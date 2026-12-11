@@ -115,8 +115,10 @@ const NS = (() => {
       if (!row.trim()) continue;
       const a = row.indexOf("\t"), b = row.indexOf("\t", a + 1), c = row.indexOf("\t", b + 1);
       if (c < 0) continue;
-      const head = row.slice(c + 1).replace(/\x01/g, "\n"), p = parse(head + "\n", row.slice(0, a));
-      out.push({ file: row.slice(0, a), mtime: Number(row.slice(a + 1, b)) * 1000, count: Number(row.slice(b + 1, c)) || 0, id: p.id, title: p.title, scope: p.scope });
+      const head = row.slice(c + 1).replace(/\x01/g, "\n"), p = parse(head + "\n", row.slice(0, a)), mtime = Number(row.slice(a + 1, b)) * 1000;
+      // created comes from the note's header; a file without one (written by hand) counts from its last change
+      const created = /^<!-- workdeck-note .*"created"/.test(head) ? p.created : stampOf(new Date(mtime));
+      out.push({ file: row.slice(0, a), mtime, created, count: Number(row.slice(b + 1, c)) || 0, id: p.id, title: p.title, scope: p.scope });
     }
     return out.sort((x, y) => y.mtime - x.mtime);
   }

@@ -2,8 +2,9 @@
  * memo as it happens). Storage lives in store.js; opened from the sidebar menus (with a scope) or the quick-note
  * modal ("all notes"). */
 const SC = ctx.scope || null; // the scope this tab was opened for; null shows every note
-// sel: the memo open in the editor · q: the memo search · pending: typed changes not written to the file yet
-const S = { hdraft: "", notes: [], filter: SC ? (SC.kind === "ws" ? "all" : SC.kind) : "all", cur: null, known: new Set(), sel: null, q: "", pending: false, delId: null, projects: [], workspaces: [], members: {}, view: "note", panel: null };
+// sel: the memo open in the editor · q / nq: the memo / note search · pending: typed changes not written to the file yet
+// nsort / msort: how the note list and the memo list are ordered (remembered in storage, see loadSorts)
+const S = { hdraft: "", notes: [], filter: SC ? (SC.kind === "ws" ? "all" : SC.kind) : "all", cur: null, known: new Set(), sel: null, q: "", nq: "", pending: false, delId: null, projects: [], workspaces: [], members: {}, view: "note", panel: null, nsort: { by: "mtime", dir: "desc" }, msort: { by: "ts", dir: "desc" } };
 let H = null; // the running helper session: { note, entry, agent, sid, screen, miss, busy, dirty, lastRaw }
 /* Before: the helper's session id and heartbeat files were /tmp/workdeck-helper-session and /tmp/workdeck-hb-<session>.
  * Now: both live in ~/.local/share/workdeck/run (the private folder agent launches already use), the session id read back
@@ -24,6 +25,7 @@ const IC = {
   chat: '<path d="M3 3.5h10v7H8.5L5.5 13v-2.5H3Z"/>',
   pen: '<path d="m10.5 3 2.5 2.5L6 12.5l-3 .5.5-3Z"/>',
   trash: '<path d="M3.5 4.5h9M6.5 4.5V3h3v1.5M5 4.5l.5 8h5l.5-8"/>',
+  sort: '<path d="M5 3v10M2.5 10.5 5 13l2.5-2.5M11 13V3M8.5 5.5 11 3l2.5 2.5"/>',
 };
 function ico(name) {
   const s = document.createElement("span");
@@ -84,13 +86,69 @@ function visible() {
   if (SC) return S.notes.filter((n) => sameScope(n.scope, SC) || n.scope.kind === "global");
   return S.notes.filter((n) => S.filter === "all" || n.scope.kind === S.filter);
 }
+/* ---------- search and order of the two lists ----------
+ * 변경 전 정책: 노트 목록은 항상 수정 시간 최신순이고 검색이 없었으며, "새 노트"는 상단 바에 있었다. 메모 목록은 작성 시간 최신순뿐이었다.
+ * 변경 후 정책: 노트 목록 위에 검색창(제목·범위 이름)과 "새 노트"·정렬 버튼을 두고, 메모 목록도 "새 메모" 옆에 정렬 버튼을 둔다.
+ *              노트는 수정한 날짜·만든 날짜·제목, 메모는 작성 시간·제목으로 정렬하며, 고른 항목을 다시 누르면 순서가 뒤집힌다.
+ *              고른 정렬은 확장 저장소에 남아 다음에도 같다. 노트·메모를 처음 열 때는 지금 순서의 첫 항목이 열린다.
+ * 변경 이유: 대장님 요청 — 노트에도 검색창과 새 노트 버튼, 노트·메모에 정렬 버튼.
+ * 영향 범위: 노트 탭의 두 목록 표시 순서와 필터. 파일과 메모 내용은 바뀌지 않는다. */
+const NOTE_SORTS = [{ by: "mtime", label: tr("수정한 날짜"), dir: "desc" }, { by: "created", label: tr("만든 날짜"), dir: "desc" }, { by: "title", label: tr("제목"), dir: "asc" }];
+const MEMO_SORTS = [{ by: "ts", label: tr("작성 시간"), dir: "desc" }, { by: "title", label: tr("제목"), dir: "asc" }];
+const cmpText = (a, b) => String(a || "").localeCompare(String(b || ""), LOCALE, { numeric: true, sensitivity: "base" });
+function sortNotes(list) {
+  const { by, dir } = S.nsort, k = dir === "asc" ? 1 : -1;
+  return [...list].sort((a, b) => k * (by === "title" ? cmpText(a.title, b.title) || a.mtime - b.mtime : by === "created" ? cmpText(a.created, b.created) || a.mtime - b.mtime : a.mtime - b.mtime));
+}
+/* Memos with the same minute keep the order they were written in (later written counts as newer). */
+function sortMemos(entries) {
+  const { by, dir } = S.msort, k = dir === "asc" ? 1 : -1;
+  return entries.map((e, i) => [e, i]).sort(([a, i], [b, j]) => k * ((by === "title" ? cmpText(memoTitle(a), memoTitle(b)) : cmpText(a.ts, b.ts)) || i - j)).map(([e]) => e);
+}
+/* Notes the list shows: the scope filter, then the search (title or scope name), in the chosen order. */
+function shownNotes() {
+  const q = S.nq.trim().toLowerCase();
+  return sortNotes(visible().filter((n) => !q || n.title.toLowerCase().includes(q) || scopeLabel(n.scope).toLowerCase().includes(q)));
+}
+const sortTitle = (opts, cur) => { const o = opts.find((x) => x.by === cur.by) || opts[0]; return tr("정렬: {0} {1}", o.label, cur.dir === "asc" ? "↑" : "↓"); };
+/* A small menu under the sort button. Picking the current order again flips its direction. */
+function sortMenu(anchor, opts, cur, onPick) {
+  const close = () => { menu.remove(); document.removeEventListener("mousedown", outside, true); document.removeEventListener("keydown", esc, true); };
+  const outside = (ev) => { if (!menu.contains(ev.target) && ev.target !== anchor && !anchor.contains(ev.target)) close(); };
+  const esc = (ev) => { if (ev.key === "Escape") close(); };
+  const prev = document.querySelector(".smenu");
+  if (prev) { prev._close(); if (prev.dataset.for === anchor.id) return; } // a second click on the same button closes it
+  const menu = el("div", { class: "smenu", "data-for": anchor.id || "" }, el("div", { class: "shead" }, tr("정렬")),
+    ...opts.map((o) => {
+      const on = o.by === cur.by;
+      return el("button", { class: "sopt" + (on ? " on" : ""), onclick: () => { close(); onPick({ by: o.by, dir: on ? (cur.dir === "asc" ? "desc" : "asc") : o.dir }); } },
+        el("span", { class: "chk" }, on ? "✓" : ""), el("span", { class: "grow" }, o.label), on ? el("span", { class: "dir" }, cur.dir === "asc" ? "↑" : "↓") : null);
+    }),
+    el("div", { class: "shint" }, tr("다시 누르면 순서를 뒤집어요")));
+  const r = anchor.getBoundingClientRect();
+  menu.style.top = `${Math.round(r.bottom + 4)}px`;
+  menu.style.right = `${Math.max(4, Math.round(window.innerWidth - r.right))}px`;
+  menu._close = close;
+  document.body.append(menu);
+  document.addEventListener("mousedown", outside, true);
+  document.addEventListener("keydown", esc, true);
+}
+async function loadSorts() {
+  const ok = (v, opts) => v && opts.some((o) => o.by === v.by) && (v.dir === "asc" || v.dir === "desc");
+  const n = await store.get("notes.sort.notes", null), m = await store.get("notes.sort.memos", null);
+  if (ok(n, NOTE_SORTS)) S.nsort = { by: n.by, dir: n.dir };
+  if (ok(m, MEMO_SORTS)) S.msort = { by: m.by, dir: m.dir };
+}
+
 function renderList() {
-  const items = visible();
+  const items = shownNotes();
+  const sortBtn = $("#nsort");
+  if (sortBtn) sortBtn.title = sortTitle(NOTE_SORTS, S.nsort);
   $("#list").replaceChildren(items.length
     ? el("div", { class: "items" }, ...items.map((n) => el("div", { class: "item" + (S.cur && S.cur.file === n.file ? " on" : ""), onclick: () => openNote(n.file) },
       el("div", { class: "t" }, el("span", { class: "title" }, n.title)),
       el("div", { class: "meta" }, chip(scopeLabel(n.scope)), el("span", {}, tr("메모 {0}개", n.count)), el("span", {}, ago(new Date(n.mtime).toISOString()))))))
-    : el("div", { class: "empty" }, tr("노트가 없어요.")));
+    : el("div", { class: "empty" }, S.nq.trim() ? tr("검색 결과가 없어요.") : tr("노트가 없어요.")));
 }
 /* Workspace membership for the ws "전체" view, read from Muxy's state file. The command text is identical to the
  * sidebar's refreshMembers (sidebar/core.js) so the same remembered exec approval applies — keep the two in sync. */
@@ -118,7 +176,7 @@ async function openNote(file, entryId) {
   // a conversation recorded as "live" that no helper is running belongs to a session that ended abruptly
   for (const e of note.entries) if (e.thread && e.thread.state === "live" && !(H && H.entry.id === e.id)) e.thread.state = "dead";
   S.cur = note; S.known = new Set(note.entries.map((e) => e.id));
-  const pick = (entryId && note.entries.find((e) => e.id === entryId)) || note.entries[note.entries.length - 1];
+  const pick = (entryId && note.entries.find((e) => e.id === entryId)) || sortMemos(note.entries)[0];
   S.sel = pick ? pick.id : null;
   renderList(); renderNote();
 }
@@ -211,7 +269,7 @@ async function deleteMemo(e) {
   if (H && H.entry === e) await endHelper("done");
   S.cur.entries = S.cur.entries.filter((x) => x.id !== e.id);
   S.delId = null;
-  if (S.sel === e.id) { const last = S.cur.entries[S.cur.entries.length - 1]; S.sel = last ? last.id : null; }
+  if (S.sel === e.id) { const next = sortMemos(S.cur.entries)[0]; S.sel = next ? next.id : null; }
   clearTimeout(saveTimer); saveTimer = null; S.pending = false;
   await persist(S.cur); // e's id is still in S.known, so the merge does not bring it back from the file
   renderMemos(); renderEditor(false); renderList();
@@ -230,12 +288,15 @@ function memoItem(e) {
       el("div", { class: "ms" }, el("span", { class: "when" }, memoWhen(e.ts)), el("span", { class: "snip" }, memoSnippet(e) || (e.issue ? e.issue.label : "")))),
     acts);
 }
-/* The middle column's rows, newest first, narrowed by the search; a new memo not written yet stays listed so it can be found. */
+/* The middle column's rows in the chosen order, narrowed by the search; a new memo not written yet stays listed so it can
+ * be found. */
 function renderMemos() {
   const box = $("#mlist");
   if (!box || !S.cur) return;
   const q = S.q.trim().toLowerCase();
-  const rows = [...S.cur.entries].reverse().filter((e) => matches(e, q) || (e.id === S.sel && fresh.has(e.id)));
+  const sortBtn = $("#msort");
+  if (sortBtn) sortBtn.title = sortTitle(MEMO_SORTS, S.msort);
+  const rows = sortMemos(S.cur.entries).filter((e) => matches(e, q) || (e.id === S.sel && fresh.has(e.id)));
   box.replaceChildren(...(rows.length ? rows.map(memoItem)
     : [el("div", { class: "empty" }, q ? tr("검색 결과가 없어요.") : tr("메모가 없어요. 새 메모를 눌러 시작하세요."))]));
 }
@@ -423,7 +484,9 @@ function renderNote() {
   q.addEventListener("input", () => { S.q = q.value; renderMemos(); });
   q.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && q.value) { q.value = ""; S.q = ""; renderMemos(); } });
   const memos = el("div", { class: "mcol" },
-    el("div", { class: "mtools" }, q, el("button", { class: "btn", title: tr("새 메모"), onclick: guard(newMemo) }, ico("pen"), " ", tr("새 메모"))),
+    el("div", { class: "mtools" }, q, el("button", { class: "btn", title: tr("새 메모"), onclick: guard(newMemo) }, ico("pen"), " ", tr("새 메모")),
+      el("button", { class: "btn sortbtn", id: "msort", "aria-label": tr("정렬"), title: sortTitle(MEMO_SORTS, S.msort),
+        onclick: (ev) => sortMenu(ev.currentTarget, MEMO_SORTS, S.msort, (v) => { S.msort = v; store.set("notes.sort.memos", v).catch(() => {}); renderMemos(); }) }, ico("sort"))),
     el("div", { class: "mlist", id: "mlist" }));
   const keep = $("#mlist"), top = keep ? keep.scrollTop : 0;
   detail.replaceChildren(head, el("div", { class: "pp-slot", id: "slot" }), el("div", { class: "nbody" }, memos, el("div", { class: "ecol", id: "ecol" })));
@@ -688,13 +751,18 @@ $("#scopes").addEventListener("click", guard(async (e) => {
   renderList(); renderNote();
 }));
 $("#new").addEventListener("click", () => { S.view = "note"; S.panel = newNoteForm; renderNote(); });
+/* The note list's search (title or scope name) and order, in the list's own header. */
+$("#nsearch").addEventListener("input", (ev) => { S.nq = ev.target.value; renderList(); });
+$("#nsearch").addEventListener("keydown", (ev) => { if (ev.key === "Escape" && ev.target.value) { ev.target.value = ""; S.nq = ""; renderList(); } });
+$("#nsort").replaceChildren(ico("sort"));
+$("#nsort").addEventListener("click", (ev) => sortMenu(ev.currentTarget, NOTE_SORTS, S.nsort, (v) => { S.nsort = v; store.set("notes.sort.notes", v).catch(() => {}); renderList(); }));
 $("#settings").addEventListener("click", () => { if (S.view === "settings") { S.view = "note"; renderNote(); } else renderSettings(); });
 /* Re-reading the open note from disk is skipped while something typed is not on disk yet: changes waiting for the
  * autosave, or a new memo that has no text so far. The memo open in the editor stays open when it is still there. */
 const unsavedTyping = () => !!(S.pending || saveTimer || (selected() && !S.known.has(S.sel)));
 function adoptLoaded(note) {
   S.cur = note; S.known = new Set(note.entries.map((x) => x.id));
-  if (!note.entries.some((x) => x.id === S.sel)) { const last = note.entries[note.entries.length - 1]; S.sel = last ? last.id : null; }
+  if (!note.entries.some((x) => x.id === S.sel)) { const first = sortMemos(note.entries)[0]; S.sel = first ? first.id : null; }
   renderNote();
 }
 /* Explicit reload: re-read the list (and membership), then the open note from disk — never over unsaved typing or a running helper. */
@@ -717,6 +785,7 @@ window.addEventListener("focus", guard(async () => {
   try { await muxy.tabs.setTitle(myTitle); } catch { /* the default title stays */ }
   tabIcon("note.text");
   await loadChoices();
+  await loadSorts();
   try { await refreshList(); } catch (e) { showErr(e); renderList(); }
   const handoff = await store.get("notes.open", null); // "저장 후 이슈로 등록" from the quick-note modal
   if (handoff && Date.now() - handoff.at < 60000) {
@@ -728,6 +797,6 @@ window.addEventListener("focus", guard(async () => {
       return;
     } catch (err) { showErr(err); }
   }
-  const first = visible()[0];
+  const first = shownNotes()[0];
   if (first) await openNote(first.file); else renderNote();
 })();

@@ -1,6 +1,18 @@
 .main { min-height: 0; }
 /* three columns: notes | memos | editor — the note list gives up width to the other two */
-.list { width: 220px; max-width: 30%; }
+.list { width: 250px; max-width: 32%; }
+.list > .nlist { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* list headers: search, new, sort (notes and memos alike) */
+.sortbtn { flex: none; padding: 3px 7px; line-height: 0; }
+.sortbtn .ico { width: 14px; height: 14px; vertical-align: 0; }
+.smenu { position: fixed; z-index: 50; min-width: 180px; padding: 4px; border: 1px solid var(--muxy-border); border-radius: 8px; background: var(--muxy-surface-solid); box-shadow: 0 8px 24px rgba(0, 0, 0, .28); }
+.smenu .shead { padding: 4px 8px 3px; font-size: 11px; color: var(--muxy-foreground-muted); }
+.smenu .sopt { display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--muxy-foreground); text-align: left; }
+.smenu .sopt:hover { background: var(--muxy-hover); }
+.smenu .sopt .chk { width: 12px; flex: none; }
+.smenu .sopt .grow { flex: 1; }
+.smenu .sopt .dir { color: var(--muxy-foreground-muted); }
+.smenu .shint { padding: 4px 8px 2px; font-size: 11px; color: var(--muxy-foreground-muted); border-top: 1px solid var(--muxy-border); margin-top: 3px; }
 .nd { display: flex; flex-direction: column; padding: 0; min-width: 0; overflow: hidden; }
 .nd .nhead { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--muxy-border); flex: none; flex-wrap: wrap; }
 .nd .nhead h2 { margin: 0; font-size: 15px; flex: 1; min-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
