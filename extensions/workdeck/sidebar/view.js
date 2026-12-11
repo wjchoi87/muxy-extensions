@@ -1202,12 +1202,15 @@ async function openBoard() {
 
 /* Issue / deploy manager for a project: one tab per project and kind, living in THAT project's tab strip.
  * The tab is opened where the user currently is, then moved into the project, so no project switch happens
- * before it holds a tab (switching to a project without tabs can make Muxy open an empty terminal). */
+ * before it holds a tab (switching to a project without tabs can make Muxy open an empty terminal).
+ * The tab is found again through findManagerTab (sidebar/shared.js): the remembered id, the id the create modal left,
+ * the tab's own title, or a single not-yet-loaded tab of that kind (notes have no fixed title, so only the ids). */
 async function openManager(p, tabType, extra = {}) {
   const key = `${p.id}:${tabType}`;
-  const known = state.managerTabs[key];
-  const mine = known ? await safe(() => muxy.tabs.list({ project: p.id }), []) : [];
-  if (known && mine.some((t) => t.id === known)) {
+  const known = await findManagerTab(p, tabType, state.managerTabs[key]);
+  if (known) {
+    if (state.managerTabs[key] !== known) { state.managerTabs[key] = known; await save(); }
+    await rememberManagerTab(p.id, tabType, known);
     if (!isCurrent(p)) await muxy.projects.switchTo(p.id);
     await muxy.tabs.switchTo(known);
     return;
@@ -1220,6 +1223,7 @@ async function openManager(p, tabType, extra = {}) {
   await muxy.tabs.switchTo(id);
   state.managerTabs[key] = id;
   await save();
+  await rememberManagerTab(p.id, tabType, id);
 }
 
 /* Notes for a workspace: it has no project of its own, so the tab opens where the user is and is reused next time.

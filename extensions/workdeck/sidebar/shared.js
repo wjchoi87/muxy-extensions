@@ -59,7 +59,12 @@ async function listSidebars() {
  * Now: the scan reports processes and sessions separately and the pane decides which session a row is.
  * Why: the pane's status line is the only unambiguous link between a terminal and a XITA session.
  * Affects: XITA rows. A session counts as working when its last event is anything but a finished turn or the opening
- *          system message and the file was written within 15 minutes. Needs commands:exec. */
+ *          system message and the file was written within 15 minutes. Needs commands:exec.
+ *
+ * 변경 전 정책: 세션 첫 메시지의 이슈 번호를 greedy sed 로 읽어, "번호: …"가 여러 번 나오면(이슈 본문에 같은 표현) 마지막 것을 썼다.
+ * 변경 후 정책: 첫 번째 "번호: …"(Workdeck 프롬프트의 머리 줄)를 쓴다.
+ * 변경 이유: 이슈 중복 진행 방지(tab/issueagent.js agentOnIssue)가 이 번호로 실행 중인 이슈를 판단한다.
+ * 영향 범위: XITA 행의 이슈 라벨과 중복 진행 판단. 명령 문구가 바뀌어 Muxy 가 실행 허용을 한 번 다시 물을 수 있다. */
 const XITA_SCAN = `NOW=$(date +%s)
 ps -axo pid=,tty=,command= | awk '$2 ~ /^ttys/ && $3 ~ /(^|\\/)xita$/ { print $1 }' | while read pid; do
   cwd=$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
@@ -77,7 +82,7 @@ for d in "$HOME"/.xita/sessions/*/; do
   [ -n "$cwd" ] || continue
   first=$(grep -m1 '"type":"user/message"' "$f" | grep -oE '"text":"([^"\\\\]|\\\\.)*"' | head -1 | sed 's/^"text":"//; s/"$//')
   title=$(printf '%s' "$first" | paste -sd' ' - | tr -d '|')
-  inum=$(printf '%s' "$first" | sed -n 's/.*번호: \\([A-Za-z0-9#_-][A-Za-z0-9#_-]*\\).*/\\1/p' | head -1)
+  inum=$(printf '%s' "$first" | grep -o '번호: [A-Za-z0-9#_-][A-Za-z0-9#_-]*' | head -1 | sed 's/^번호: //')
   ititle=$(printf '%s' "$first" | sed -n 's/.*제목: \\([^\\\\]*\\).*/\\1/p' | paste -sd' ' - | tr -d '|')
   last=$(tail -c 60000 "$f" | grep -oE '"type":"[a-z]+/[a-z_]+"' | tail -1)
   state=idle
@@ -435,4 +440,38 @@ async function relayIssueOutbox(run) {
 function clipText(text, max) {
   const chars = Array.from(String(text || "").trim());
   return chars.length > max ? chars.slice(0, max - 1).join("") + "…" : chars.join("");
+}
+
+/* ---------- finding a project's manager tab again (sidebar openManager, create modal openInManager) ----------
+ * 변경 전 정책: 관리 탭(이슈·배포·브랜치 청소)은 사이드바가 메모리 상태(state.managerTabs)에 기억한 id 로만 다시 찾았다.
+ * 변경 후 정책: 1) 호출한 쪽이 기억한 id 2) 사이드바와 이슈 등록 모달이 함께 쓰는 storage "managerTabIds" 의 id
+ *              3) 탭이 스스로 붙이는 제목("이슈 · <프로젝트>") 4) 아직 로드 전이라 manifest 기본 제목("Issues")인 탭이 그 프로젝트에
+ *              하나뿐일 때 — 이 순서로 그 프로젝트의 탭 목록에서 찾는다. 찾거나 새로 연 id 는 2)에 남긴다.
+ * 변경 이유: 모달이 연 이슈 탭을 사이드바가 몰라 이슈 탭이 두 개 생겼고, 제목만으로는 이름을 바꾼 탭·로드 전 탭을 놓쳤다.
+ * 영향 범위: issues / deploys / cleanup 탭을 여는 경로. 다른 확장의 탭은 제목이 같아도 4)에서 하나뿐일 때만 잡힐 수 있다. */
+const MANAGER_TABS_KEY = "managerTabIds";
+const MANAGER_TAB_TITLES = { issues: ["이슈 · {0}", "Issues"], deploys: ["배포 · {0}", "Deploys"], cleanup: ["브랜치 청소 · {0}", "Branch cleanup"] };
+async function findManagerTab(project, tabType, remembered) {
+  let tabs = [], shared = {};
+  try { tabs = await muxy.tabs.list({ project: project.id }); } catch { return null; }
+  try { shared = (await muxy.storage.get(MANAGER_TABS_KEY)) || {}; } catch { /* the other ways still work */ }
+  const alive = (id) => !!id && tabs.some((t) => t.id === id);
+  if (alive(remembered)) return remembered;
+  const saved = shared[`${project.id}:${tabType}`];
+  if (alive(saved)) return saved;
+  const titles = MANAGER_TAB_TITLES[tabType];
+  if (!titles) return null;
+  const web = tabs.filter((t) => t.kind === "extensionWebView");
+  const own = web.find((t) => (t.customTitle || t.title) === tr(titles[0], project.name || ""));
+  if (own) return own.id;
+  const plain = web.filter((t) => !t.customTitle && t.title === titles[1]);
+  return plain.length === 1 ? plain[0].id : null;
+}
+async function rememberManagerTab(projectID, tabType, id) {
+  try {
+    const shared = (await muxy.storage.get(MANAGER_TABS_KEY)) || {};
+    if (shared[`${projectID}:${tabType}`] === id) return;
+    shared[`${projectID}:${tabType}`] = id;
+    await muxy.storage.set(MANAGER_TABS_KEY, shared);
+  } catch { /* finding the tab by title still works */ }
 }

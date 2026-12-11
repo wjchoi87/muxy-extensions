@@ -16,9 +16,36 @@ async function init() {
   $("#source").querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.src === S.source));
   renderFilters();
   await refreshRuns();
-  await load();
-  // the "running" marks follow the agent tabs, so they are re-read now and then
-  setInterval(async () => { if (!document.hidden && !IA.starting.size && (await refreshRuns())) { renderList(); const old = detail.querySelector(".agentbox.issue"); if (old && S.spec) old.replaceWith(issueAgentBox(S.spec)); } }, 8000);
+  if (!(await openHandedIssue())) await load();
+  // the "running" marks follow the agents actually running, so they are re-read now and then
+  setInterval(async () => {
+    if (document.hidden) return;
+    if (await openHandedIssue()) return;
+    if (!IA.starting.size && (await refreshRuns())) { renderList(); const old = detail.querySelector(".agentbox.issue"); if (old && S.spec) old.replaceWith(issueAgentBox(S.spec)); }
+  }, 8000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) openHandedIssue(); });
+}
+
+/* Opens an issue handed over by the "이슈 관리에서 보기" button of the create modal (storage "issueOpen", written by
+ * openInManager in modal/create.js): switches to its tracker and shows its detail as a click on its row would.
+ * Only a hand-over for this tab's project and at most two minutes old is taken; it is cleared once taken, so another
+ * Issues tab does not open it too. Resolves true when it opened one (the list is then reloaded here). */
+const HANDOVER_MAX_MS = 120000;
+async function openHandedIssue() {
+  const h = await store.get("issueOpen", null);
+  if (!h || norm(h.path) !== norm(ctx.path)) return false;
+  await store.set("issueOpen", null).catch(() => {});
+  if (Date.now() - (h.at || 0) > HANDOVER_MAX_MS || h.ref == null || (h.source !== "github" && h.source !== "linear")) return false;
+  if (h.source === "github" && !S.slug) return false;
+  if (S.source !== h.source) {
+    S.source = h.source; S.query = ""; S.checked.clear(); S.anchor = null; store.set("issuesSource", S.source).catch(() => {});
+    $("#source").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x.dataset.src === S.source));
+    renderFilters();
+  }
+  const it = h.source === "github" ? { key: "gh" + h.ref, raw: { number: h.ref } } : { key: "ln" + h.ref, raw: { id: h.ref } };
+  select(it);
+  load(); // the new issue joins the list; the detail is already loading on its own
+  return true;
 }
 
 $("#source").addEventListener("click", (e) => {
@@ -492,6 +519,8 @@ const LN_DETAIL = `query($id: String!) { issue(id: $id) { ${LN_FIELDS} branchNam
 
 async function showLinear(it) {
   const d = (await linear(LN_DETAIL, { id: it.raw.id })).issue;
+  // an issue opened by its identifier (handed over from the create modal) takes the list's key, so its row lights up
+  if (S.selItem === it && it.key !== "ln" + d.id) { it.key = "ln" + d.id; it.raw.id = d.id; S.selected = it.key; renderList(); }
   const kids = d.children.nodes;
   const openKids = kids.filter((k) => k.state.type !== "completed" && k.state.type !== "canceled"); // finished sub-issues are not handed to the agent
   const comment = el("textarea", { placeholder: tr("댓글 작성…") });
@@ -539,6 +568,7 @@ async function showLinear(it) {
 /* Creating an issue happens in a modal shared with the sidebar menu. */
 async function showCreate() {
   const done = await muxy.modal.openWebview({ entry: "modal/create.html", width: 840, height: 760, dismissOnOutsideClick: false, data: { name: ctx.name, path: ctx.path } });
+  if (await openHandedIssue()) return; // "이슈 관리에서 보기": this tab stayed on screen, so no visibility change brings it
   if (done) load();
 }
 

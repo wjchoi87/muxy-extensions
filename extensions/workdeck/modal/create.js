@@ -165,18 +165,59 @@ function githubForm(ghLabels) {
   return wrap;
 }
 
+/* The tracker's own reference of a created issue, read from its address: GitHub's number, Linear's identifier (the Linear
+ * API takes the identifier wherever it takes the id). null when the address has neither. */
+function issueRef(source, url) {
+  const m = source === "github" ? /\/issues\/(\d+)/.exec(url || "") : /\/issue\/([A-Za-z0-9]+-\d+)/.exec(url || "");
+  return m ? (source === "github" ? Number(m[1]) : m[1].toUpperCase()) : null;
+}
+
+/* Shows the issue in this project's Issues tab: the issue is left in storage ("issueOpen") for the tab to pick up, then
+ * the tab is brought forward, or opened in the project when there is none. The tab is found the way the sidebar finds it
+ * (findManagerTab in sidebar/shared.js), and the id is left in the shared record so the sidebar reuses a tab opened here. */
+async function openInManager(source, ref) {
+  await store.set("issueOpen", { path: norm(ctx.path), source, ref, at: Date.now() });
+  const project = (await muxy.projects.list()).find((p) => norm(p.path) === norm(ctx.path));
+  if (!project) throw new Error(tr("이 프로젝트를 Muxy에서 찾지 못했어요"));
+  const remembered = ((await store.get("state", {})).managerTabs || {})[`${project.id}:issues`];
+  let id = await findManagerTab(project, "issues", remembered);
+  if (!id) {
+    id = await muxy.tabs.open({ kind: "extensionWebView", extension: { id: muxy.extensionID, tabType: "issues", data: { name: ctx.name, path: ctx.path } } });
+    if (!(await muxy.tabs.list({ project: project.id })).some((t) => t.id === id)) await muxy.tabs.move(id, { project: project.id });
+  }
+  await rememberManagerTab(project.id, "issues", id);
+  if (!project.isActive) await muxy.projects.switchTo(project.id);
+  await muxy.tabs.switchTo(id);
+}
+
 /* Before: a "created" line at the top with a single Close button. Now: the confirmation sits in the middle of the modal
  * with Close and "New issue", which opens a clean form for the next one; closing in any way (button, Esc, header Close)
- * hands back the last created issue so the opener reloads. Why: filing several issues in a row without reopening. */
+ * hands back the last created issue so the opener reloads. Why: filing several issues in a row without reopening.
+ *
+ * 변경 전 정책: 등록 완료 화면에 이슈 주소(URL) 전체가 링크 텍스트로 보이고, 누르면 브라우저·Linear 앱으로 나갔다.
+ * 변경 후 정책: 주소 대신 "이슈 열기 ↗" 링크(주소는 hover 로만 보임)와 "이슈 관리에서 보기" 버튼을 둔다. 버튼은 이 프로젝트의
+ *              이슈 관리 탭을 열거나 앞으로 가져와 방금 만든 이슈의 상세를 연다(목록에서 이슈를 누른 것과 같은 화면).
+ * 변경 이유: 대장님이 등록 직후 Linear 웹·앱으로 벗어나지 않고 Muxy 안에서 이슈를 보길 원했다.
+ * 영향 범위: 이슈 등록 모달의 완료 화면(직접 작성·카카오톡, GitHub·Linear 모두). 주소에서 번호/식별자를 못 읽으면 버튼은 숨긴다. */
 function showDone(source, url) {
   lastCreated = { source, url };
   $("#source").hidden = true;
   ctx.prefill = null; // the handed-over draft was used by the first issue
+  const ref = issueRef(source, url);
+  const msg = el("div", {});
+  const view = ref == null ? null : el("button", { class: "btn primary", onclick: async () => {
+    view.disabled = true; msg.replaceChildren();
+    try { await openInManager(source, ref); finish(); }
+    catch (e) { msg.replaceChildren(errorBox(e)); view.disabled = false; }
+  } }, tr("이슈 관리에서 보기"));
   body.replaceChildren(el("div", { class: "done" }, el("h2", {}, tr("이슈를 등록했어요")),
-    url ? el("div", { class: "meta" }, el("a", { href: "#", onclick: (e) => { e.preventDefault(); openUrl(url); } }, url)) : null,
+    url ? el("div", { class: "meta" }, ref != null ? `${source === "github" ? "#" + ref : ref} · ` : "",
+      el("a", { href: url, title: url, class: "issuelink", onclick: (e) => { e.preventDefault(); openUrl(url); } }, tr("이슈 열기 ↗"))) : null,
+    msg,
     el("div", { class: "bar" },
       el("button", { class: "btn", onclick: () => finish() }, tr("닫기")),
-      el("button", { class: "btn primary", onclick: () => { $("#source").hidden = false; M.mode = "manual"; show(M.source); } }, tr("신규 등록")))));
+      el("button", { class: "btn", onclick: () => { $("#source").hidden = false; M.mode = "manual"; show(M.source); } }, tr("신규 등록")),
+      view)));
 }
 
 function manualForm(teams) {

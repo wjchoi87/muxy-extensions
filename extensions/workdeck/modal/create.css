@@ -4,6 +4,7 @@
 .done { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; text-align: center; padding: 30px 10px; }
 .done h2 { margin: 0; }
 .done .bar { justify-content: center; margin-top: 8px; }
+.done .issuelink { color: var(--muxy-accent); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 
 .modebar { margin-left: 8px; }
 .pplist.tall { max-height: 360px; }
