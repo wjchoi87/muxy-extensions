@@ -32,11 +32,37 @@ async function load(quiet) {
   catch (e) { view.replaceChildren(errorBox(e)); }
 }
 
-async function confirmThen(title, message, button, fn) {
-  const ok = await muxy.dialog.confirm({ title, message, buttons: [button, tr("취소")], default: tr("취소"), cancel: tr("취소") });
+/* Asks, then runs `fn`. `busy` shows that it is running (merge and review submission take a few seconds):
+ * { btn, label, done, lock } — the pressed button turns into a spinner with `label`, and it and the controls in `lock` stay
+ * disabled until `fn` ends. On success the button keeps `done` (still disabled) while the caller reloads; on failure
+ * everything is put back.
+ * 변경 전 정책: 확인 후 실행되는 동안 화면에 아무 변화가 없어, 머지가 끝날 때까지 버튼을 다시 누를 수 있었다.
+ * 변경 후 정책: 진행 중에는 누른 버튼에 스피너와 "머지 중…" 같은 문구가 보이고, 그 버튼과 같은 영역의 버튼이 비활성이다.
+ * 변경 이유: 대장님 지적 — 머지를 눌러도 반응이 없어 모르는 사람은 한 번 더 누를 것 같다.
+ * 영향 범위: PR 상세의 머지·리뷰 제출. busy 없이 부르는 다른 확인 동작(Actions 재실행·취소·워크플로 실행)은 그대로다. */
+async function confirmThen(title, message, button, fn, busy) {
+  if (busy) { if (busy.btn.dataset.asking) return false; busy.btn.dataset.asking = "1"; } // a second click while the question is up
+  let ok;
+  try { ok = await muxy.dialog.confirm({ title, message, buttons: [button, tr("취소")], default: tr("취소"), cancel: tr("취소") }); }
+  finally { if (busy) delete busy.btn.dataset.asking; }
   if (!ok) return false;
-  try { await fn(); } catch (e) { view.prepend(errorBox(e)); return false; }
+  const restore = busy ? showBusy(busy.btn, busy.label, busy.lock) : null;
+  try { await fn(); } catch (e) { if (restore) restore(); view.prepend(errorBox(e)); return false; }
+  if (busy && busy.done) busy.btn.replaceChildren(busy.done); // stays disabled until the view reloads
   return true;
+}
+/* Disables `btn` and the controls in `lock`, shows a spinner and `label` in `btn`, and returns a function that undoes it. */
+function showBusy(btn, label, lock = []) {
+  const all = [btn, ...lock].filter(Boolean);
+  const was = all.map((b) => b.disabled), content = [...btn.childNodes];
+  for (const b of all) b.disabled = true;
+  btn.classList.add("busy"); btn.setAttribute("aria-busy", "true");
+  btn.replaceChildren(el("span", { class: "spin", "aria-hidden": "true" }), label);
+  return () => {
+    all.forEach((b, i) => { b.disabled = was[i]; });
+    btn.classList.remove("busy"); btn.removeAttribute("aria-busy");
+    btn.replaceChildren(...content);
+  };
 }
 
 /* ---------- check / run status helpers ---------- */
@@ -141,15 +167,25 @@ async function showPr(pr, detail, toAgent) {
     const comment = el("textarea", { placeholder: tr("리뷰 의견 / 댓글…") });
     const msg = el("div", {});
     const reload = () => showPr(pr, detail);
-    const submit = (flag, label, danger) => el("button", { class: "btn " + (danger ? "danger" : flag === "--approve" ? "primary" : ""), onclick: async () => {
-      const body = comment.value.trim();
-      if (flag === "--request-changes" && !body) { msg.replaceChildren(errorBox(tr("변경 요청에는 의견이 필요해요"))); return; }
-      if (await confirmThen(tr("PR #{0}에 \"{1}\"을(를) 제출할까요?", n, label), body || tr("(의견 없음)"), label, () => gh(["pr", "review", String(n), "-R", D.slug, flag, ...(body ? ["-b", body] : [])]))) reload();
-    } }, label);
+    // the PR's actions: while one of them runs, the others are locked too, so a merge and a review never overlap
+    const actions = [];
+    const others = (btn) => [...actions.filter((b) => b !== btn), comment];
+    const submit = (flag, label, danger) => {
+      const btn = el("button", { class: "btn " + (danger ? "danger" : flag === "--approve" ? "primary" : ""), onclick: async () => {
+        const body = comment.value.trim();
+        if (flag === "--request-changes" && !body) { msg.replaceChildren(errorBox(tr("변경 요청에는 의견이 필요해요"))); return; }
+        if (await confirmThen(tr("PR #{0}에 \"{1}\"을(를) 제출할까요?", n, label), body || tr("(의견 없음)"), label, () => gh(["pr", "review", String(n), "-R", D.slug, flag, ...(body ? ["-b", body] : [])]),
+          { btn, label: tr("제출 중…"), done: tr("제출했어요"), lock: others(btn) })) reload();
+      } }, label);
+      actions.push(btn);
+      return btn;
+    };
     const mergeSel = el("select", {}); for (const [v, t] of [["--squash", "Squash"], ["--merge", "Merge commit"], ["--rebase", "Rebase"]]) mergeSel.append(el("option", { value: v }, t));
     const merge = el("button", { class: "btn danger", onclick: async () => {
-      if (await confirmThen(tr("PR #{0}을(를) 머지할까요?", n), tr("{0}\n{1} → {2}\n머지 방식: {3}\n(되돌리기 어려운 동작이에요)", d.title, d.headRefName, d.baseRefName, mergeSel.selectedOptions[0].textContent), tr("머지"), () => gh(["pr", "merge", String(n), "-R", D.slug, mergeSel.value]))) load();
+      if (await confirmThen(tr("PR #{0}을(를) 머지할까요?", n), tr("{0}\n{1} → {2}\n머지 방식: {3}\n(되돌리기 어려운 동작이에요)", d.title, d.headRefName, d.baseRefName, mergeSel.selectedOptions[0].textContent), tr("머지"), () => gh(["pr", "merge", String(n), "-R", D.slug, mergeSel.value], { timeoutMs: 120000 }), // a merge can outlast the default 30 s
+        { btn: merge, label: tr("머지 중…"), done: tr("머지했어요"), lock: [mergeSel, ...others(merge)] })) load();
     } }, tr("머지"));
+    actions.push(merge);
     const diffBox = el("div", {});
     const diffBtn = el("button", { class: "btn", onclick: async () => {
       diffBtn.disabled = true; diffBox.replaceChildren(el("div", { class: "loading" }, tr("diff를 불러오는 중…")));
