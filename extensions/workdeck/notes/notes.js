@@ -2,7 +2,8 @@
  * memo as it happens). Storage lives in store.js; opened from the sidebar menus (with a scope) or the quick-note
  * modal ("all notes"). */
 const SC = ctx.scope || null; // the scope this tab was opened for; null shows every note
-const S = { mode: "helper", hdraft: "", notes: [], filter: SC ? (SC.kind === "ws" ? "all" : SC.kind) : "all", cur: null, known: new Set(), editId: null, delId: null, draft: "", projects: [], workspaces: [], members: {}, view: "note", panel: null };
+// sel: the memo open in the editor · q: the memo search · pending: typed changes not written to the file yet
+const S = { hdraft: "", notes: [], filter: SC ? (SC.kind === "ws" ? "all" : SC.kind) : "all", cur: null, known: new Set(), sel: null, q: "", pending: false, delId: null, projects: [], workspaces: [], members: {}, view: "note", panel: null };
 let H = null; // the running helper session: { note, entry, agent, sid, screen, miss, busy, dirty, lastRaw }
 /* Before: the helper's session id and heartbeat files were /tmp/workdeck-helper-session and /tmp/workdeck-hb-<session>.
  * Now: both live in ~/.local/share/workdeck/run (the private folder agent launches already use), the session id read back
@@ -38,8 +39,18 @@ const dayLabel = (ts) => new Date(ts.slice(0, 10) + "T00:00:00").toLocaleDateStr
 const showErr = (e) => { const b = $("#banner"); b.replaceChildren(String((e && e.message) || e)); b.hidden = false; setTimeout(() => { b.hidden = true; }, 8000); };
 const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { showErr(e); } };
 
-/* ---------- saving: memos another window added (the quick-note modal) are merged in rather than overwritten ---------- */
-async function persist(note) {
+/* ---------- saving: memos another window added (the quick-note modal) are merged in rather than overwritten ----------
+ * 변경 전 정책: 저장(persist)이 호출되는 대로 바로 실행돼, 자동 저장·도우미 기록·이슈 연결이 겹치면 읽기-병합-쓰기가 서로 섞일 수 있었다.
+ * 변경 후 정책: 모든 저장은 한 줄로 세워 앞의 저장이 끝난 뒤 다음 것을 실행한다(실패해도 다음 저장은 계속된다).
+ * 변경 이유: 편집기 자동 저장이 생기면서 저장이 잦아져, 겹친 쓰기로 메모가 빠질 수 있는 틈을 없앤다.
+ * 영향 범위: 노트 탭의 모든 노트 저장. 파일 형식과 병합 규칙은 그대로다. */
+let persistChain = Promise.resolve();
+function persist(note) {
+  const run = persistChain.then(() => persistNow(note));
+  persistChain = run.catch(() => {});
+  return run;
+}
+async function persistNow(note) {
   if (note.file) {
     const disk = await NS.read(note.file);
     if (disk != null) {
@@ -50,6 +61,9 @@ async function persist(note) {
   }
   await NS.save(note);
   if (note === S.cur) S.known = new Set(note.entries.map((e) => e.id));
+  // the note list shows the new memo count, title and time right away instead of at the next folder scan
+  const listed = S.notes.find((n) => n.file === note.file);
+  if (listed) { listed.count = note.entries.length; listed.title = note.title; listed.mtime = Date.now(); renderList(); }
 }
 
 /* ---------- list ---------- */
@@ -95,13 +109,17 @@ async function refreshList() {
   renderList();
 }
 
-async function openNote(file) {
+/* Opens a note with `entryId` (or its newest memo) in the editor; whatever was typed in the previous note is saved first. */
+async function openNote(file, entryId) {
   if (H && S.cur && H.note.file !== file) { showErr(new Error(tr("작성 도우미를 끝낸 뒤 다른 노트로 이동해 주세요."))); return; }
-  S.view = "note"; S.editId = null; S.delId = null; S.panel = null;
+  await leaveMemo();
+  S.view = "note"; S.delId = null; S.panel = null; S.q = "";
   const note = H && H.note.file === file ? H.note : await NS.load(file);
   // a conversation recorded as "live" that no helper is running belongs to a session that ended abruptly
   for (const e of note.entries) if (e.thread && e.thread.state === "live" && !(H && H.entry.id === e.id)) e.thread.state = "dead";
   S.cur = note; S.known = new Set(note.entries.map((e) => e.id));
+  const pick = (entryId && note.entries.find((e) => e.id === entryId)) || note.entries[note.entries.length - 1];
+  S.sel = pick ? pick.id : null;
   renderList(); renderNote();
 }
 
@@ -118,52 +136,257 @@ function threadBlock(e) {
     (msgs.length || t.raw) ? el("details", {}, el("summary", {}, tr("대화 원문")), ...msgs, t.raw ? el("pre", {}, t.raw) : null) : null);
 }
 
-/* How a memo's body is shown.
- * Before: the memo went through renderMarkdown, so blank lines vanished, "- " lines became bullets and bold/code marks were styled.
- * Now: the text is shown exactly as typed (line breaks and blank lines kept, nothing reformatted); only http(s) URLs
- *       become clickable links.
- * Why: the owner wants a memo to read back exactly as it was entered.
- * Affects: memo bodies in the notes tab only. The file on disk was already verbatim; the helper's thread summary is
- *          still rendered as Markdown. */
-function memoText(x) {
-  const box = el("div", { class: "mtext" });
-  const re = /https?:\/\/[^\s<)]+/g;
-  let last = 0, m;
-  while ((m = re.exec(x))) {
-    if (m.index > last) box.append(x.slice(last, m.index));
-    box.append(mdLink(m[0], m[0]));
-    last = m.index + m[0].length;
+/* ---------- one note: memo list (middle column) and editor (right column) ----------
+ * 변경 전 정책: 노트를 열면 메모 본문이 시간순으로 모두 펼쳐지고, 아래 입력창에 적어 Enter 로 바로 저장했다. 메모 수정은 행의 편집
+ *              버튼으로 작은 입력창을 열어 Enter 로 저장했고, 도우미·편집·삭제 버튼이 행 hover 에 함께 떴다.
+ * 변경 후 정책: 노트 목록 | 메모 목록 | 편집기의 3단. 메모 목록은 최신순으로 첫 줄(제목)과 날짜·둘째 줄 미리보기만 보여 주고, 위에
+ *              검색창(본문·도우미 정리·이슈 번호)이 있다. 메모를 누르면 오른쪽 편집기에서 바로 고친다: Enter 는 줄바꿈, 입력을 멈추면
+ *              자동 저장, Cmd/Ctrl+S 즉시 저장, Tab 들여쓰기. "새 메모"는 빈 메모를 편집기에 열고, 그렇게 새로 만든 메모를 아무것도
+ *              적지 않고 떠나면 남기지 않는다(맥 메모처럼; 파일에 있던 빈 메모는 그대로 둔다). 행에는 hover 시 삭제만 보이고, 도우미
+ *              대화·이슈 등록은 편집기 상단에 있다.
+ * 변경 이유: 대장님 요청 — 입력창 제약 없이 에디터처럼 쓰고, 원노트·맥 메모처럼 목록에서 골라 바로 편집.
+ * 영향 범위: 노트 탭의 메모 표시·작성·편집·삭제. 파일 형식(store.js), 빠른 메모, 작성 도우미, 이슈 등록 흐름은 그대로다. */
+const SAVE_DELAY_MS = 700;
+let saveTimer = null;
+const selected = () => (S.cur ? S.cur.entries.find((e) => e.id === S.sel) || null : null);
+const firstLine = (x) => (String(x || "").split("\n").find((l) => l.trim()) || "").trim();
+const memoTitle = (e) => clipText(firstLine(e.x), 80) || (e.thread ? tr("(작성 도우미 대화)") : tr("새 메모"));
+function memoSnippet(e) {
+  const lines = String(e.x || "").split("\n").map((l) => l.trim()).filter(Boolean);
+  const sum = e.thread && e.thread.summary ? firstLine(String(e.thread.summary).replace(/^\s*[-*]\s*/gm, "")) : "";
+  return clipText(lines[1] || (lines.length ? "" : sum), 90);
+}
+const memoWhen = (ts) => (ts.slice(0, 10) === NS.stampOf().slice(0, 10) ? hhmm(ts)
+  : new Date(ts.slice(0, 10) + "T00:00:00").toLocaleDateString(LOCALE, { year: "2-digit", month: "numeric", day: "numeric" }));
+/* A memo made with "새 메모" in this tab that still has nothing in it (no text, no helper conversation, no issue) is not
+ * kept once it is left. Memos that came from the file are never dropped this way, even when they are empty. */
+const isBlank = (e) => !String(e.x || "").trim() && !e.thread && !e.issue;
+const fresh = new Set(); // ids of memos made with "새 메모" in this tab
+const matches = (e, q) => !q || [e.x, e.thread && e.thread.summary, e.issue && e.issue.label].some((v) => String(v || "").toLowerCase().includes(q));
+
+/* Saving while typing: the open note is written SAVE_DELAY_MS after the last keystroke, on blur, on Cmd/Ctrl+S and before
+ * anything that leaves the memo or the note. persist() still merges memos another window added meanwhile. */
+function setSaveState() { const s = $("#sstate"); if (s) s.textContent = S.pending || saveTimer ? tr("저장 중…") : tr("저장됨"); }
+function scheduleSave() {
+  S.pending = true;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => { flushSave(); }, SAVE_DELAY_MS);
+  setSaveState();
+}
+async function flushSave() {
+  clearTimeout(saveTimer); saveTimer = null;
+  if (!S.pending || !S.cur) { setSaveState(); return; }
+  S.pending = false;
+  try { await persist(S.cur); } catch (e) { S.pending = true; showErr(e); }
+  setSaveState();
+}
+/* Leaving the open memo: a new memo left blank is dropped (written away if it had reached the file; its id stays in
+ * S.known so persist() does not take it back as another window's memo), then whatever is pending is saved. */
+async function leaveMemo() {
+  const e = selected();
+  if (e && fresh.has(e.id) && isBlank(e) && !(H && H.entry === e)) {
+    fresh.delete(e.id);
+    S.cur.entries = S.cur.entries.filter((x) => x !== e);
+    if (S.known.has(e.id)) S.pending = true;
+    S.sel = null;
   }
-  if (last < x.length) box.append(x.slice(last));
-  return box;
+  await flushSave();
+}
+async function selectMemo(id) {
+  if (S.sel === id) return;
+  await leaveMemo();
+  S.sel = id; S.delId = null;
+  renderMemos(); renderEditor(true);
+}
+async function newMemo() {
+  const cur = selected();
+  if (cur && fresh.has(cur.id) && isBlank(cur)) { renderEditor(true); return; } // already on a new, empty memo
+  await leaveMemo();
+  const e = NS.entry("");
+  fresh.add(e.id);
+  S.cur.entries.push(e); S.sel = e.id; S.delId = null;
+  renderMemos(); renderEditor(true);
+}
+async function deleteMemo(e) {
+  if (H && H.entry === e) await endHelper("done");
+  S.cur.entries = S.cur.entries.filter((x) => x.id !== e.id);
+  S.delId = null;
+  if (S.sel === e.id) { const last = S.cur.entries[S.cur.entries.length - 1]; S.sel = last ? last.id : null; }
+  clearTimeout(saveTimer); saveTimer = null; S.pending = false;
+  await persist(S.cur); // e's id is still in S.known, so the merge does not bring it back from the file
+  renderMemos(); renderEditor(false); renderList();
 }
 
-function memoRow(e) {
-  const busy = !!H;
-  if (S.editId === e.id) {
-    const ta = el("textarea", {}); ta.value = e.x;
-    const save = guard(async () => { const v = ta.value.trim(); if (v !== e.x) { e.x = v; await persist(S.cur); } S.editId = null; renderNote(); });
-    ta.addEventListener("keydown", (ev) => {
-      if (ev.isComposing) return;
-      if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); save(); } else if (ev.key === "Escape") { S.editId = null; renderNote(); }
-    });
-    setTimeout(() => ta.focus(), 0);
-    return el("div", { class: "memo" }, el("time", {}, hhmm(e.ts)), el("div", { class: "mb" }, ta,
-      el("div", { class: "erow" }, el("button", { class: "btn primary", onclick: save }, tr("저장")), el("button", { class: "btn", onclick: () => { S.editId = null; renderNote(); } }, tr("취소")), el("span", { class: "hint" }, tr("Enter 저장 · Shift+Enter 줄바꿈 · Esc 취소")))));
-  }
-  const confirming = S.delId === e.id;
-  const acts = confirming
-    ? el("div", { class: "acts on" }, el("span", { class: "ask" }, tr("삭제할까요?")),
-      el("button", { class: "btn", onclick: guard(async () => { if (H && H.entry === e) await endHelper("done"); S.cur.entries = S.cur.entries.filter((x) => x.id !== e.id); S.known.delete(e.id); S.delId = null; await NS.save(S.cur); renderNote(); renderList(); }) }, tr("삭제")),
-      el("button", { class: "btn", onclick: () => { S.delId = null; renderNote(); } }, tr("취소")))
-    : el("div", { class: "acts" },
-      el("button", { class: "btn", title: tr("에이전트와 대화로 이어가기"), disabled: busy, onclick: () => openHelperPicker(e) }, ico("chat")),
-      el("button", { class: "btn", title: tr("편집"), onclick: () => { S.editId = e.id; S.delId = null; renderNote(); } }, ico("pen")),
-      el("button", { class: "btn", title: tr("삭제"), onclick: () => { S.delId = e.id; S.editId = null; renderNote(); } }, ico("trash")));
-  return el("div", { class: "memo" }, el("time", {}, hhmm(e.ts)),
-    el("div", { class: "mb" }, e.x ? memoText(e.x) : (e.thread ? el("span", { class: "empty-note" }, tr("(작성 도우미 대화)")) : null),
-      e.issue ? el("div", { class: "meta" }, el("a", { href: "#", onclick: (ev) => { ev.preventDefault(); openUrl(e.issue.url); } }, e.issue.label)) : null, threadBlock(e)),
+function memoItem(e) {
+  const stop = (fn) => (ev) => { ev.stopPropagation(); fn(); };
+  const acts = S.delId === e.id
+    ? el("div", { class: "macts on" }, el("span", { class: "ask" }, tr("삭제할까요?")),
+      el("button", { class: "btn", onclick: stop(guard(() => deleteMemo(e))) }, tr("삭제")),
+      el("button", { class: "btn", onclick: stop(() => { S.delId = null; renderMemos(); }) }, tr("취소")))
+    : el("div", { class: "macts" }, el("button", { class: "btn", title: tr("삭제"), onclick: stop(() => { S.delId = e.id; renderMemos(); }) }, ico("trash")));
+  return el("div", { class: "mitem" + (e.id === S.sel ? " on" : ""), "data-id": e.id, onclick: guard(() => selectMemo(e.id)) },
+    el("div", { class: "mbody" },
+      el("div", { class: "mt" }, el("span", { class: "title" }, memoTitle(e)), e.thread ? ico("chat") : null),
+      el("div", { class: "ms" }, el("span", { class: "when" }, memoWhen(e.ts)), el("span", { class: "snip" }, memoSnippet(e) || (e.issue ? e.issue.label : "")))),
     acts);
+}
+/* The middle column's rows, newest first, narrowed by the search; a new memo not written yet stays listed so it can be found. */
+function renderMemos() {
+  const box = $("#mlist");
+  if (!box || !S.cur) return;
+  const q = S.q.trim().toLowerCase();
+  const rows = [...S.cur.entries].reverse().filter((e) => matches(e, q) || (e.id === S.sel && fresh.has(e.id)));
+  box.replaceChildren(...(rows.length ? rows.map(memoItem)
+    : [el("div", { class: "empty" }, q ? tr("검색 결과가 없어요.") : tr("메모가 없어요. 새 메모를 눌러 시작하세요."))]));
+}
+/* Redraws one row in place while its memo is typed into, so the list follows without losing the editor's caret. */
+function updateRow(e) {
+  const row = document.querySelector(`.mitem[data-id="${e.id}"]`);
+  if (row) row.replaceWith(memoItem(e));
+}
+function refreshThread() {
+  const box = $("#ethread"), e = selected();
+  if (box && e) box.replaceChildren(...[threadBlock(e)].filter(Boolean));
+}
+
+/* The helper's screen and message box, under the editor while a helper runs on this note. */
+function helperArea() {
+  const ht = el("textarea", { id: "hinput", placeholder: tr("도우미에게 보낼 메시지"), disabled: !H.sid });
+  ht.value = S.hdraft || "";
+  ht.addEventListener("input", () => { S.hdraft = ht.value; });
+  const send = guard(async () => { const v = ht.value.trim(); if (!v) return; S.hdraft = ""; ht.value = ""; await sendToAgent(v); });
+  ht.addEventListener("keydown", (ev) => { if (ev.isComposing) return; if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); send(); } });
+  return el("div", { class: "harea" }, el("div", { class: "hpanel", id: "hpanel" }),
+    el("div", { class: "compose helpermode" }, ht,
+      el("div", { class: "crow2" }, el("span", { class: "hint", style: "margin:0" }, tr("Enter 전송 · Shift+Enter 줄바꿈")), el("span", { class: "grow" }),
+        el("button", { class: "btn primary", id: "hsend", disabled: !H.sid, onclick: send }, tr("보내기")))));
+}
+
+/* Line numbers beside the editor and a status bar under it.
+ * 변경 전 정책: 편집기는 줄 번호도 커서 위치 표시도 없는 입력칸이었다.
+ * 변경 후 정책: 왼쪽에 줄 번호(현재 줄 강조), 아래 상태바에 Ln·Col, 선택한 글자 수, 전체 줄·글자 수를 보여 준다. 긴 줄은 화면에서
+ *              줄바꿈되므로, 같은 폭·글꼴의 숨긴 측정용 요소로 실제 줄(논리 줄)마다 높이를 재서 번호 칸 높이를 맞춘다(번호는 논리
+ *              줄 기준, VS Code 의 word wrap 과 같다). Col 은 VS Code 처럼 탭을 다음 탭 위치(편집기 tab-size 4)까지의 칸으로 센다.
+ *              긴 메모에서도 입력이 무거워지지 않게, 폭이 바뀔 때만 모든 줄을 재고 입력 때는 바뀐 줄만 다시 잰다(한 프레임에 한 번).
+ * 변경 이유: 대장님 요청 — 편집기처럼 줄 번호와 line/col 상태바.
+ * 영향 범위: 노트 탭 편집기 표시만. 메모 내용과 저장 방식은 그대로다. */
+const EDITOR_TAB = 4; // keep equal to tab-size of textarea.editor in notes.css
+let editorRO = null; // the open editor's ResizeObserver; replaced with the editor
+const caretOf = (ta) => (ta.selectionDirection === "backward" ? ta.selectionStart : ta.selectionEnd);
+/* 1-based column of the caret, a tab counting up to the next tab stop. */
+function columnOf(lineText) {
+  let col = 0;
+  for (const ch of lineText) col = ch === "\t" ? col + EDITOR_TAB - (col % EDITOR_TAB) : col + 1;
+  return col + 1;
+}
+function editorChrome(ta) {
+  const gutter = el("div", { class: "egutter", "aria-hidden": "true" });
+  const pad = el("div", { class: "pad" });
+  gutter.append(pad);
+  const mirror = el("div", { class: "emirror", "aria-hidden": "true" });
+  const pos = el("span", { class: "epos" }), sel = el("span", { class: "esel" }), total = el("span", { class: "etotal" });
+  const status = el("div", { class: "estatus" }, pos, sel, el("span", { class: "grow" }), total);
+  let lines = [], heights = [], width = -1, frame = 0, curLine = 0;
+  const rows = () => gutter.children; // number rows, then the pad
+  const markLine = () => {
+    const n = ta.value.slice(0, caretOf(ta)).split("\n").length;
+    if (n === curLine) return;
+    const old = rows()[curLine - 1], now = rows()[n - 1];
+    if (old && old !== pad) old.classList.remove("on");
+    if (now && now !== pad) now.classList.add("on");
+    curLine = n;
+  };
+  const paintStatus = () => {
+    const at = caretOf(ta), before = ta.value.slice(0, at), start = before.lastIndexOf("\n") + 1;
+    pos.textContent = `Ln ${before.split("\n").length}, Col ${columnOf(before.slice(start))}`;
+    const n = Math.abs(ta.selectionEnd - ta.selectionStart);
+    sel.textContent = n ? tr("{0}자 선택", n) : "";
+    total.textContent = tr("{0}줄 · {1}자", (ta.value.match(/\n/g) || []).length + 1, ta.value.length);
+    markLine();
+  };
+  const measure = (list) => {
+    mirror.replaceChildren(...list.map((l) => el("div", {}, l || "\u200b")));
+    return [...mirror.children].map((d) => d.getBoundingClientRect().height);
+  };
+  /* Each logical line is measured in the mirror (same width, font and wrapping as the text area), so a wrapped line's
+   * number takes the height of all its rows. With the width unchanged, the lines equal at the start and at the end keep
+   * their measured height and only the edited middle is measured again. */
+  const paintLines = () => {
+    frame = 0;
+    if (!ta.isConnected) return;
+    const cs = getComputedStyle(ta);
+    const w = Math.max(0, ta.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
+    const next = ta.value.split("\n");
+    let from = 0;
+    if (w !== width) {
+      width = w; mirror.style.width = `${w}px`;
+      heights = measure(next);
+    } else {
+      let tail = 0;
+      while (from < next.length && from < lines.length && next[from] === lines[from]) from++;
+      while (tail < next.length - from && tail < lines.length - from && next[next.length - 1 - tail] === lines[lines.length - 1 - tail]) tail++;
+      heights = [...heights.slice(0, from), ...measure(next.slice(from, next.length - tail)), ...heights.slice(heights.length - tail)];
+    }
+    lines = next;
+    // rows are numbered by position, so only the count and the heights from the first edited line on change
+    while (rows().length - 1 > heights.length) gutter.removeChild(pad.previousSibling);
+    for (let i = rows().length - 1; i < heights.length; i++) gutter.insertBefore(el("div", {}, String(i + 1)), pad);
+    for (let i = from; i < heights.length; i++) rows()[i].style.height = `${heights[i]}px`;
+    for (const old of gutter.querySelectorAll(".on")) old.classList.remove("on"); // a mark left on a reused row goes too
+    curLine = 0;
+    markLine();
+    gutter.scrollTop = ta.scrollTop;
+  };
+  const schedule = () => { if (!frame) frame = requestAnimationFrame(paintLines); };
+  ta.addEventListener("input", () => { schedule(); paintStatus(); });
+  ta.addEventListener("scroll", () => { gutter.scrollTop = ta.scrollTop; });
+  for (const ev of ["keyup", "mouseup", "select", "focus"]) ta.addEventListener(ev, paintStatus);
+  if (editorRO) editorRO.disconnect();
+  editorRO = new ResizeObserver(() => schedule());
+  editorRO.observe(ta);
+  return { wrap: el("div", { class: "ewrap" }, gutter, ta, mirror), status, paint: () => { paintLines(); paintStatus(); }, paintStatus };
+}
+let editorStatus = null; // paints the open editor's status bar on any caret move (see the selectionchange listener)
+document.addEventListener("selectionchange", () => { if (editorStatus && document.activeElement && document.activeElement.classList.contains("editor")) editorStatus(); });
+
+/* The right column: the open memo in a full-height editor, its issue and helper conversation below. */
+function renderEditor(focus) {
+  const box = $("#ecol");
+  if (!box || !S.cur) return;
+  const helper = H && H.note === S.cur ? helperArea() : null;
+  const e = selected();
+  if (!e) {
+    if (editorRO) { editorRO.disconnect(); editorRO = null; }
+    editorStatus = null;
+    box.replaceChildren(el("div", { class: "empty grow" }, S.cur.entries.length ? tr("메모를 고르거나 새 메모를 만드세요.") : tr("새 메모를 눌러 첫 메모를 적어 보세요.")), helper);
+    renderHelper();
+    return;
+  }
+  const ta = el("textarea", { class: "editor", placeholder: tr("메모를 입력하세요"), spellcheck: "false" });
+  ta.value = e.x || "";
+  ta.addEventListener("input", () => { e.x = ta.value; scheduleSave(); updateRow(e); });
+  ta.addEventListener("keydown", (ev) => {
+    if (ev.isComposing) return;
+    if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === "s") { ev.preventDefault(); flushSave(); }
+    else if (ev.key === "Tab" && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) { ev.preventDefault(); document.execCommand("insertText", false, "\t"); }
+  });
+  ta.addEventListener("blur", () => { if (S.pending) flushSave(); });
+  const tools = el("div", { class: "etools" },
+    el("span", { class: "when" }, `${dayLabel(e.ts)} ${hhmm(e.ts)}`),
+    el("span", { class: "sstate", id: "sstate" }),
+    el("span", { class: "grow" }),
+    el("button", { class: "btn", title: tr("에이전트와 대화로 이어가기"), disabled: !!H, onclick: () => openHelperPicker(e) }, ico("chat"), " ", tr("도우미")),
+    el("button", { class: "btn", onclick: guard(async () => { if (!String(e.x || "").trim()) return; await flushSave(); await registerIssue(e); }) }, tr("이슈로 등록")));
+  const chrome = editorChrome(ta);
+  editorStatus = chrome.paintStatus;
+  box.replaceChildren(tools, chrome.wrap, chrome.status,
+    e.issue ? el("div", { class: "eissue meta" }, tr("이슈"), el("a", { href: "#", onclick: (ev) => { ev.preventDefault(); openUrl(e.issue.url); } }, e.issue.label)) : null,
+    el("div", { id: "ethread" }, ...[threadBlock(e)].filter(Boolean)),
+    helper);
+  setSaveState();
+  renderHelper();
+  chrome.paint(); // after the editor is in place, so its width can be measured
+  if (focus) setTimeout(() => ta.focus(), 0);
 }
 
 /* With no note open the detail pane still has to host a panel: "새 노트" sets S.panel and calls this, and the slot is
@@ -193,54 +416,21 @@ function renderNote() {
       const c = await muxy.dialog.confirm({ title: tr("\"{0}\" 노트를 삭제할까요?", note.title), message: tr("파일은 휴지통으로 이동해요."), buttons: [tr("삭제"), tr("취소")], default: tr("취소"), cancel: tr("취소") });
       if (c !== tr("삭제")) return;
       if (H) await endHelper("done");
-      await NS.trash(note.file); S.cur = null; await refreshList(); renderNote();
+      clearTimeout(saveTimer); saveTimer = null; S.pending = false; // the file goes to the Trash; nothing left to save
+      await NS.trash(note.file); S.cur = null; S.sel = null; await refreshList(); renderNote();
     }) }, tr("노트 삭제")));
-  const entries = el("div", { class: "entries", id: "entries" });
-  let lastDay = "";
-  for (const e of note.entries) {
-    const d = e.ts.slice(0, 10);
-    if (d !== lastDay) { entries.append(el("div", { class: "day" }, dayLabel(e.ts))); lastDay = d; }
-    entries.append(memoRow(e));
-  }
-  if (!note.entries.length) entries.append(el("div", { class: "empty" }, tr("아직 메모가 없어요. 아래에 적고 저장해 보세요.")));
-  const ta = el("textarea", { placeholder: tr("메모 입력 · Enter 저장 / Shift+Enter 줄바꿈") });
-  ta.value = S.draft;
-  ta.addEventListener("input", () => { S.draft = ta.value; });
-  const add = (thenIssue) => guard(async () => {
-    const v = ta.value.trim();
-    if (!v) return;
-    const e = NS.entry(v);
-    note.entries.push(e); S.draft = ""; ta.value = "";
-    await persist(note); renderNote(); renderList();
-    if (thenIssue) await registerIssue(e);
-  });
-  ta.addEventListener("keydown", (ev) => { if (ev.isComposing) return; if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); add(false)(); } });
-  const mode = H && S.mode !== "memo" ? "helper" : "memo";
-  const seg = () => el("div", { class: "seg", style: "margin-bottom:8px" },
-    el("button", { class: mode === "helper" ? "on" : "", onclick: () => { S.mode = "helper"; renderNote(); } }, tr("도우미에게")),
-    el("button", { class: mode === "memo" ? "on" : "", onclick: () => { S.mode = "memo"; renderNote(); } }, tr("메모 저장")));
-  let compose;
-  if (mode === "helper") {
-    // while a helper runs, the box at the bottom of the note talks to it, so typing happens where the memo box normally is
-    const ht = el("textarea", { placeholder: tr("도우미에게 보낼 메시지"), disabled: !H.sid });
-    ht.value = S.hdraft || "";
-    ht.addEventListener("input", () => { S.hdraft = ht.value; });
-    const send = guard(async () => { const v = ht.value.trim(); if (!v) return; S.hdraft = ""; ht.value = ""; await sendToAgent(v); });
-    ht.addEventListener("keydown", (ev) => { if (ev.isComposing) return; if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); send(); } });
-    if (!S.editId && !S.panel) setTimeout(() => ht.focus(), 0);
-    compose = el("div", { class: "compose helpermode" }, seg(), ht,
-      el("div", { class: "crow2" }, el("span", { class: "hint", style: "margin:0" }, tr("Enter 전송 · Shift+Enter 줄바꿈")), el("span", { class: "grow" }), el("button", { class: "btn primary", disabled: !H.sid, onclick: send }, tr("보내기"))));
-  } else {
-    compose = el("div", { class: "compose" }, H ? seg() : null, ta,
-      el("div", { class: "crow2" }, el("button", { class: "btn", onclick: add(false) }, tr("저장")), el("span", { class: "grow" }), el("button", { class: "btn primary", onclick: add(true) }, tr("저장 후 이슈로 등록"))),
-      el("div", { class: "hint" }, tr("Enter 저장 · Shift+Enter 줄바꿈")));
-  }
-  const keep = $("#entries");
-  const top = keep ? keep.scrollTop : 0, atEnd = !keep || keep.scrollHeight - keep.scrollTop - keep.clientHeight < 40;
-  detail.replaceChildren(head, el("div", { class: "pp-slot", id: "slot" }), entries, H ? el("div", { class: "hpanel", id: "hpanel" }) : null, compose);
+  const q = el("input", { type: "text", class: "msearch", placeholder: tr("메모 검색"), value: S.q });
+  q.addEventListener("input", () => { S.q = q.value; renderMemos(); });
+  q.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && q.value) { q.value = ""; S.q = ""; renderMemos(); } });
+  const memos = el("div", { class: "mcol" },
+    el("div", { class: "mtools" }, q, el("button", { class: "btn", title: tr("새 메모"), onclick: guard(newMemo) }, ico("pen"), " ", tr("새 메모"))),
+    el("div", { class: "mlist", id: "mlist" }));
+  const keep = $("#mlist"), top = keep ? keep.scrollTop : 0;
+  detail.replaceChildren(head, el("div", { class: "pp-slot", id: "slot" }), el("div", { class: "nbody" }, memos, el("div", { class: "ecol", id: "ecol" })));
   if (S.panel) $("#slot").append(S.panel());
-  entries.scrollTop = atEnd ? entries.scrollHeight : top;
-  renderHelper();
+  renderMemos();
+  $("#mlist").scrollTop = top;
+  renderEditor(false);
 }
 
 /* ---------- new note / settings ---------- */
@@ -349,7 +539,9 @@ function helperPrompt(agentName, entry, draftPath, withNote, noteAbs) {
 async function startHelper(agent, entry, withNote) {
   if (H) return;
   const note = S.cur;
+  if (entry !== selected()) await leaveMemo();
   if (!entry) { entry = NS.entry(""); note.entries.push(entry); }
+  S.sel = entry.id; // the conversation's memo is the one open in the editor
   entry.thread = { agent: agent.name, state: "live", summary: (entry.thread && entry.thread.summary) || "", raw: (entry.thread && entry.thread.raw) || "", msgs: (entry.thread && entry.thread.msgs) || [], at: NS.stampOf() };
   await persist(note);
   const draftPath = await NS.abs(`.threads/${entry.id}.md`);
@@ -362,7 +554,6 @@ async function startHelper(agent, entry, withNote) {
   let command;
   try { command = `cd ${dir} && echo "$MUXY_SESSION_ID" > ${HELPER_SID_FILE} && ${HELPER_WATCHDOG} ` + await agentCommand(agent, helperPrompt(agent.name, entry, draftPath, withNote, noteAbs), dir); }
   catch (e) { entry.thread.state = "dead"; await persist(note).catch(() => {}); renderNote(); throw e; } // nothing was started
-  S.mode = "helper";
   H = { note, entry, agent, sid: null, tabId: null, screen: "", miss: 0, busy: false, dirty: false, lastRaw: 0, tries: 0, err: null };
   renderNote();
   try {
@@ -414,7 +605,8 @@ async function tick() {
     h.err = h.err && !h.sid ? h.err : null;
   } catch (e) { h.err = String((e && e.message) || e); }
   h.busy = false;
-  if (H === h) { renderHelper(); if (changed && S.cur === h.note && !S.editId && !document.activeElement?.closest?.(".compose")) renderNote(); }
+  // only the conversation part and the memo's row are redrawn, so typing in the editor or the message box goes on
+  if (H === h) { renderHelper(); if (changed && S.cur === h.note) { refreshThread(); updateRow(h.entry); } }
 }
 
 async function sendToAgent(text) {
@@ -425,7 +617,7 @@ async function sendToAgent(text) {
   h.entry.thread.msgs.push({ t: NS.stampOf().slice(11), x: text });
   await persist(h.note); // the user's message is on disk before the agent has answered
   setTimeout(tick, 1500);
-  renderNote();
+  refreshThread();
 }
 
 /* Ending the helper also ends its agent session and closes the terminal tab it opened, so nothing is left behind. */
@@ -452,6 +644,8 @@ async function endHelper(state) {
 function renderHelper() {
   const box = $("#hpanel");
   if (!box || !H) return;
+  // the message box opens once the agent's session is known (it is not yet when the helper area is first drawn)
+  for (const id of ["#hinput", "#hsend"]) { const n = $(id); if (n) n.disabled = !H.sid; }
   const t = H.entry.thread;
   const scr = el("div", { class: "hscreen" }, H.screen ? renderScreen(H.screen) : el("div", { class: "empty-note" }, H.sid ? tr("화면을 불러오는 중…") : tr("에이전트를 시작하는 중…")));
   box.replaceChildren(
@@ -466,6 +660,7 @@ function renderHelper() {
 /* ---------- closing the tab ends the helper (and its agent) first ---------- */
 try {
   muxy.lifecycle.onBeforeClose(async () => {
+    await Promise.race([leaveMemo(), new Promise((r) => setTimeout(r, 4000))]).catch(() => {}); // what was typed is written first
     if (H) await Promise.race([endHelper("done"), new Promise((r) => setTimeout(r, 4000))]).catch(() => {});
     return false;
   });
@@ -481,29 +676,42 @@ if (SC && SC.kind === "ws") {
 } else {
   $("#scopes").hidden = !!SC;
 }
-$("#scopes").addEventListener("click", (e) => {
+$("#scopes").addEventListener("click", guard(async (e) => {
   const b = e.target.closest("button");
   if (!b) return;
   if (H) { showErr(new Error(tr("작성 도우미를 끝낸 뒤 다른 노트로 이동해 주세요."))); return; }
+  await leaveMemo(); // what was typed in the open memo is saved before the note closes
   S.filter = b.dataset.s;
   $("#scopes").querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
-  // choosing another scope clears the open note (and whatever was half done in it)
-  S.cur = null; S.known = new Set(); S.editId = null; S.delId = null; S.panel = null; S.draft = ""; S.view = "note";
+  // choosing another scope closes the open note (a half-written panel goes with it)
+  S.cur = null; S.known = new Set(); S.sel = null; S.q = ""; S.delId = null; S.panel = null; S.view = "note";
   renderList(); renderNote();
-});
+}));
 $("#new").addEventListener("click", () => { S.view = "note"; S.panel = newNoteForm; renderNote(); });
 $("#settings").addEventListener("click", () => { if (S.view === "settings") { S.view = "note"; renderNote(); } else renderSettings(); });
-/* Explicit reload: re-read the list (and membership), then the open note from disk — never over a draft or a running helper. */
+/* Re-reading the open note from disk is skipped while something typed is not on disk yet: changes waiting for the
+ * autosave, or a new memo that has no text so far. The memo open in the editor stays open when it is still there. */
+const unsavedTyping = () => !!(S.pending || saveTimer || (selected() && !S.known.has(S.sel)));
+function adoptLoaded(note) {
+  S.cur = note; S.known = new Set(note.entries.map((x) => x.id));
+  if (!note.entries.some((x) => x.id === S.sel)) { const last = note.entries[note.entries.length - 1]; S.sel = last ? last.id : null; }
+  renderNote();
+}
+/* Explicit reload: re-read the list (and membership), then the open note from disk — never over unsaved typing or a running helper. */
 $("#refresh").addEventListener("click", guard(async () => {
   await refreshList();
-  if (H || S.draft || S.editId || S.view !== "note" || !S.cur) return;
+  if (H || unsavedTyping() || S.view !== "note" || !S.cur) return;
   const note = await NS.load(S.cur.file).catch(() => null);
-  if (note) { S.cur = note; S.known = new Set(note.entries.map((x) => x.id)); renderNote(); }
+  if (note) adoptLoaded(note);
 }));
+/* Coming back to the tab picks up memos another window (the quick-note modal) added; the open memo keeps its caret
+ * unless the set of memos changed. */
 window.addEventListener("focus", guard(async () => {
-  if (H || S.editId || S.view === "settings") return;
+  if (H || S.view === "settings") return;
   await refreshList();
-  if (S.cur && !S.draft) { const note = await NS.load(S.cur.file).catch(() => null); if (note && JSON.stringify(note.entries.map((e) => e.id)) !== JSON.stringify(S.cur.entries.map((e) => e.id))) { S.cur = note; S.known = new Set(note.entries.map((e) => e.id)); renderNote(); } }
+  if (!S.cur || unsavedTyping()) return;
+  const note = await NS.load(S.cur.file).catch(() => null);
+  if (note && JSON.stringify(note.entries.map((e) => e.id)) !== JSON.stringify(S.cur.entries.map((e) => e.id))) adoptLoaded(note);
 }));
 (async () => {
   try { await muxy.tabs.setTitle(myTitle); } catch { /* the default title stays */ }
@@ -514,7 +722,7 @@ window.addEventListener("focus", guard(async () => {
   if (handoff && Date.now() - handoff.at < 60000) {
     await store.set("notes.open", null);
     try {
-      await openNote(handoff.file);
+      await openNote(handoff.file, handoff.entryId);
       const e = S.cur.entries.find((x) => x.id === handoff.entryId);
       if (e && handoff.issue) await registerIssue(e);
       return;
