@@ -404,7 +404,7 @@ async function showGithub(it) {
 
 /* ---------------- Linear ---------------- */
 
-const LN_FIELDS = "id identifier title url updatedAt priorityLabel state { id name type color } team { id key name } assignee { name } project { id name } parent { id identifier title }";
+const LN_FIELDS = "id identifier title url updatedAt priorityLabel state { id name type color } team { id key name } assignee { id name } project { id name } parent { id identifier title }";
 const normName = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9가-힣]/g, "");
 
 /* Linear caps query complexity, so projects come in pages of 100 with only a few teams each (up to 300 projects). */
@@ -517,6 +517,49 @@ function groupByParent(rows) {
 /* One Linear issue with everything the detail and the agent prompt need. */
 const LN_DETAIL = `query($id: String!) { issue(id: $id) { ${LN_FIELDS} branchName description createdAt comments { nodes { id body createdAt user { name } } } team { states { nodes { id name type color } } } children(first: 50) { nodes { id identifier title description url state { name type color } assignee { name } } } } }`;
 
+/* Who can be assigned in a team (active members) and who "I" am, read once per team for the assignee picker. A failed read
+ * is not kept, so the next detail tries again. */
+const teamMembersCache = new Map();
+function teamMembers(teamId) {
+  if (!teamMembersCache.has(teamId)) {
+    teamMembersCache.set(teamId, linear(`query($id: String!) { viewer { id } team(id: $id) { members(first: 250) { nodes { id name active } } } }`, { id: teamId })
+      .then((r) => ({ me: r.viewer.id, list: r.team.members.nodes.filter((m) => m.active !== false) }))
+      .catch((e) => { teamMembersCache.delete(teamId); throw e; }));
+  }
+  return teamMembersCache.get(teamId);
+}
+
+/* The assignee row of a Linear issue's detail, above its states.
+ * 변경 전 정책: 담당자는 상단 정보 줄에 이름으로만 보였고, 바꾸려면 Linear 웹·앱으로 가야 했다.
+ * 변경 후 정책: 상태 위에 "담당" 줄을 두어 현재 담당자를 보여 주고, 목록(담당자 없음 · 나 · 팀의 활성 멤버)에서 바꾼다.
+ *              현재 담당자가 팀 밖 사람이어도 목록에 남는다. 바꾸는 동안 다른 버튼과 함께 잠기고, 성공하면 상세를 다시 읽고,
+ *              실패하면 원래 담당자로 돌아온다.
+ * 변경 이유: 대장님 요청 — 이슈 상세에서 상태 위에 현재 담당자를 표시하고 바로 바꿀 수 있게.
+ * 영향 범위: Linear 이슈 상세. GitHub 이슈와 목록 행의 담당자 표시는 그대로다. */
+function assigneeRow(d, act, btns) {
+  const cur = d.assignee ? d.assignee.id : "";
+  const pick = el("select", { disabled: true, title: tr("담당자 변경") }, el("option", { value: cur }, tr("불러오는 중…")));
+  btns.push(pick);
+  teamMembers(d.team.id).then(({ me, list }) => {
+    const people = list.map((m) => ({ id: m.id, name: m.name }));
+    if (d.assignee && !people.some((m) => m.id === cur)) people.push({ id: cur, name: d.assignee.name }); // assigned from outside the team
+    people.sort((a, b) => (a.id === me ? -1 : b.id === me ? 1 : a.name.localeCompare(b.name, LOCALE)));
+    pick.replaceChildren(el("option", { value: "" }, tr("담당자 없음")), ...people.map((m) => el("option", { value: m.id }, m.id === me ? tr("{0} (나)", m.name) : m.name)));
+    pick.value = cur;
+    // the list may arrive while another action holds the detail's buttons (the current state's button is always off)
+    pick.disabled = btns.some((b) => b !== pick && b.disabled && !b.classList.contains("cur"));
+  }).catch((e) => {
+    pick.replaceChildren(el("option", { value: cur }, tr("담당자 목록을 못 불러왔어요")));
+    pick.title = String((e && e.message) || e);
+  });
+  pick.addEventListener("change", () => {
+    if (pick.value === cur) return;
+    act(() => linear(`mutation($id: String!, $a: String) { issueUpdate(id: $id, input: { assigneeId: $a }) { success } }`, { id: d.id, a: pick.value || null }))
+      .then(() => { if (pick.isConnected) pick.value = cur; }); // still here: the change failed (success redraws the detail)
+  });
+  return el("div", { class: "bar" }, el("span", { class: "meta" }, tr("담당")), el("b", {}, d.assignee ? d.assignee.name : tr("없음")), pick);
+}
+
 async function showLinear(it) {
   const d = (await linear(LN_DETAIL, { id: it.raw.id })).issue;
   // an issue opened by its identifier (handed over from the create modal) takes the list's key, so its row lights up
@@ -551,8 +594,9 @@ async function showLinear(it) {
     buildPrompt: (extra, env) => issuePrompt("Linear", { title: d.title, num: d.identifier, url: d.url, body: d.description, comments: d.comments.nodes.map((c) => ({ who: (c.user || {}).name, body: c.body })), children: openKids }, extra, env) });
   detail.replaceChildren(
     el("h2", {}, `${d.identifier} ${d.title}`),
-    el("div", { class: "bar" }, chip(d.state.name, d.state.color), d.team && el("span", { class: "meta" }, d.team.key), d.project && el("span", { class: "meta" }, tr("프로젝트: ") + d.project.name), el("span", { class: "meta" }, `${d.assignee ? d.assignee.name : tr("담당자 없음")} · ${ago(d.createdAt)}`)),
+    el("div", { class: "bar" }, chip(d.state.name, d.state.color), d.team && el("span", { class: "meta" }, d.team.key), d.project && el("span", { class: "meta" }, tr("프로젝트: ") + d.project.name), el("span", { class: "meta" }, ago(d.createdAt))), // the assignee has its own row below
     d.parent ? el("div", { class: "bar" }, el("span", { class: "meta" }, tr("상위 그룹")), el("a", { href: "#", onclick: (e) => { e.preventDefault(); select({ key: "ln" + d.parent.id, raw: { id: d.parent.id } }); } }, `${d.parent.identifier} ${d.parent.title}`)) : null,
+    assigneeRow(d, act, btns),
     el("div", { class: "bar" }, el("span", { class: "meta" }, tr("상태")), ...stateBtns),
     el("div", { class: "bar" }, el("span", { class: "meta" }, tr("프로젝트")), el("b", {}, d.project ? d.project.name : tr("없음")), projBtn),
     projBox,
