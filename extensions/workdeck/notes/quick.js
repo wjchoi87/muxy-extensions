@@ -16,24 +16,26 @@ async function save(thenIssue) {
     const { note, entry } = await NS.quickAdd(scopes[cur], v);
     text.value = "";
     if (thenIssue) {
-      await openNotesTab(scopes[cur], note.file, entry.id); // the issue form needs a project; the notes tab asks for one when the scope has none
+      await handToNotes(scopes[cur], note.file, entry.id); // the issue form needs a project; the notes tab asks for one when the scope has none
       return;
     }
     await muxy.modal.submitWebview({ saved: true, file: note.file }).catch(() => muxy.modal.closeWebview());
   } catch (e) { fail(e); }
 }
 
-/* "저장 후 이슈로 등록" hands over to the notes tab, which already knows how to pick the project and open the issue form. */
-async function openNotesTab(scope, file, entryId) {
+/* "저장 후 이슈로 등록" hands over to the notes tab, which already knows how to pick the project and open the issue form.
+ * The scope's notes tab is reused when one is open anywhere (openNotesTab in sidebar/shared.js); one that is already
+ * open picks the hand-over up when it comes forward (notes.js, focus). */
+async function handToNotes(scope, file, entryId) {
   await store.set("notes.open", { file, entryId, issue: true, at: Date.now() });
-  await muxy.tabs.open({ kind: "extensionWebView", extension: { id: muxy.extensionID, tabType: "notes", data: scope.kind === "global" ? {} : { scope }, singleton: false } });
+  await openNotesTab(scope);
   await muxy.modal.closeWebview();
 }
 
 $("#save").addEventListener("click", () => save(false));
 $("#issue").addEventListener("click", () => save(true));
 $("#close").addEventListener("click", () => muxy.modal.closeWebview());
-$("#all").addEventListener("click", async () => { try { await muxy.tabs.open({ kind: "extensionWebView", extension: { id: muxy.extensionID, tabType: "notes", data: {}, singleton: true } }); } catch (e) { return fail(e); } await muxy.modal.closeWebview(); });
+$("#all").addEventListener("click", async () => { try { await openNotesTab(null); } catch (e) { return fail(e); } await muxy.modal.closeWebview(); });
 text.addEventListener("keydown", (e) => { if (e.isComposing) return; if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); save(false); } });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") muxy.modal.closeWebview(); });
 

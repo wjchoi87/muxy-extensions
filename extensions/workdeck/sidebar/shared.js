@@ -467,11 +467,71 @@ async function findManagerTab(project, tabType, remembered) {
   const plain = web.filter((t) => !t.customTitle && t.title === titles[1]);
   return plain.length === 1 ? plain[0].id : null;
 }
-async function rememberManagerTab(projectID, tabType, id) {
+async function rememberTabKey(key, id) {
   try {
     const shared = (await muxy.storage.get(MANAGER_TABS_KEY)) || {};
-    if (shared[`${projectID}:${tabType}`] === id) return;
-    shared[`${projectID}:${tabType}`] = id;
+    if (shared[key] === id) return;
+    shared[key] = id;
     await muxy.storage.set(MANAGER_TABS_KEY, shared);
   } catch { /* finding the tab by title still works */ }
+}
+const rememberManagerTab = (projectID, tabType, id) => rememberTabKey(`${projectID}:${tabType}`, id);
+
+/* ---------- the notes tab of a scope, opened once and reused wherever it is ----------
+ * 변경 전 정책: 사이드바의 노트 버튼·워크스페이스 노트는 기억한 탭 id 를 "지금 프로젝트의 탭"에서만 찾아, 다른 프로젝트에 있으면
+ *              새 탭을 또 열었다. 빠른 메모 창의 "저장 후 이슈로 등록"은 매번 새 노트 탭을, "전체 노트 보기"는 아무 노트 탭이나 열었다.
+ * 변경 후 정책: 모든 경로가 이 함수를 쓴다. 모든 프로젝트의 탭에서 1) 사이드바가 기억한 id 2) 공유 기록(managerTabIds)의 id
+ *              3) 노트 탭이 스스로 붙이는 제목("노트" / "노트 · <범위>") 순으로 찾고, 찾은 탭을 다시 쓴다. 전체·전역·워크스페이스
+ *              노트는 프로젝트에 속하지 않으니 지금 보고 있는 프로젝트로 옮겨 열고(프로젝트가 바뀌지 않는다), 프로젝트 노트는 그
+ *              프로젝트로 가서 연다. 없을 때만 새로 열고, 연 id 를 공유 기록에 남긴다.
+ * 변경 이유: 대장님 지적 — 다른 프로젝트에서 노트를 열면 노트 탭이 계속 늘어났다.
+ * 영향 범위: 노트 탭을 여는 모든 경로(사이드바 노트 버튼·워크스페이스/프로젝트 메뉴·빠른 메모 창). 노트 내용은 그대로다. */
+const notesKey = (scope) => (scope && scope.kind !== "global" ? `notes:${scope.kind}:${scope.id}` : "notes:all");
+const notesTitle = (scope) => (scope && scope.kind !== "global" ? `${tr("노트")} · ${scope.name || tr("전역")}` : tr("노트"));
+async function findNotesTab(scope) {
+  const key = notesKey(scope);
+  let shared = {}, remembered = {};
+  try { shared = (await muxy.storage.get(MANAGER_TABS_KEY)) || {}; } catch { /* titles still work */ }
+  try { remembered = ((await muxy.storage.get("state")) || {}).managerTabs || {}; } catch { /* titles still work */ }
+  // a project's notes were remembered under "<project>:notes" by the sidebar's project menu
+  const ids = [remembered[key], shared[key], scope && scope.kind === "proj" ? remembered[`${scope.id}:notes`] : null, scope && scope.kind === "proj" ? shared[`${scope.id}:notes`] : null].filter(Boolean);
+  const all = [];
+  for (const p of await muxy.projects.list().catch(() => [])) for (const t of await muxy.tabs.list({ project: p.id }).catch(() => [])) all.push({ tab: t, project: p });
+  for (const id of ids) { const hit = all.find((x) => x.tab.id === id); if (hit) return hit; }
+  const title = notesTitle(scope);
+  const web = all.filter((x) => x.tab.kind === "extensionWebView");
+  const titled = web.filter((x) => (x.tab.customTitle || x.tab.title) === title);
+  const hit = titled.find((x) => scope && scope.kind === "proj" && x.project.id === scope.id) || titled[0];
+  if (hit) return hit;
+  /* A tab Muxy restored but has not loaded yet still carries the manifest title ("Notes") for every scope, so only the
+   * all-notes tab may be taken that way, and only when there is exactly one such tab. Once a notes tab has loaded it
+   * records its own id (registerNotesTab in notes/notes.js), which is found above from then on. */
+  if (scope && scope.kind !== "global") return null;
+  const plain = web.filter((x) => !x.tab.customTitle && x.tab.title === "Notes");
+  return plain.length === 1 ? plain[0] : null;
+}
+/* Opens (or brings forward) the notes tab of `scope` (null or global: all notes) and resolves its tab id. */
+async function openNotesTab(scope) {
+  const proj = scope && scope.kind === "proj" ? scope.id : null;
+  const projects = await muxy.projects.list().catch(() => []);
+  const here = projects.find((p) => p.isActive);
+  const found = await findNotesTab(scope);
+  let id, home;
+  if (found) {
+    id = found.tab.id;
+    if (proj) home = found.project.id;
+    else if (here && found.project.id !== here.id) {
+      await muxy.tabs.move(id, { project: here.id }); // follows the user
+      // the move shows up in the tab list a moment later (same wait as moveToThisProject in tab/agents.js)
+      for (let i = 0; i < 5 && !(await muxy.tabs.list({ project: here.id }).catch(() => [])).some((t) => t.id === id); i++) await new Promise((r) => setTimeout(r, 200));
+    } else home = found.project.id;
+  } else {
+    id = await muxy.tabs.open({ kind: "extensionWebView", extension: { id: muxy.extensionID, tabType: "notes", data: scope && scope.kind !== "global" ? { scope } : {} } });
+    if (proj && projects.some((p) => p.id === proj) && !(await muxy.tabs.list({ project: proj }).catch(() => [])).some((t) => t.id === id)) await muxy.tabs.move(id, { project: proj });
+    if (proj) home = proj;
+  }
+  if (home && !(here && here.id === home)) await muxy.projects.switchTo(home);
+  await muxy.tabs.switchTo(id);
+  await rememberTabKey(notesKey(scope), id);
+  return id;
 }

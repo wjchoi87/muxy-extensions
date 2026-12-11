@@ -20,7 +20,8 @@ const NS = (() => {
   const SH = {
     write: PRE + 'F="$R/$NOTES_FILE"; mkdir -p "$(dirname "$F")" && cat > "$F.tmp" && mv "$F.tmp" "$F"',
     read: PRE + 'cat "$R/$NOTES_FILE"',
-    list: PRE + 'find "$R" -maxdepth 3 -name "*.md" -type f -not -path "*/.threads/*" 2>/dev/null | while IFS= read -r f; do printf "%s\\t%s\\t%s\\t%s\\n" "${f#"$R"/}" "$(stat -f %m "$f")" "$(grep -c "^## [0-9]" "$f")" "$(head -c 700 "$f" | tr "\\n" "\\001")"; done',
+    // the second field is "<modified>,<born>" (seconds): born is when the file was made, used for notes without a header
+    list: PRE + 'find "$R" -maxdepth 3 -name "*.md" -type f -not -path "*/.threads/*" 2>/dev/null | while IFS= read -r f; do printf "%s\\t%s\\t%s\\t%s\\n" "${f#"$R"/}" "$(stat -f %m,%B "$f")" "$(grep -c "^## [0-9]" "$f")" "$(head -c 700 "$f" | tr "\\n" "\\001")"; done',
     thread: PRE + '[ -n "$HB_SID" ] && touch "$HOME/.local/share/workdeck/run/hb-$HB_SID"; cat "$R/.threads/$NOTES_FILE"',
     abs: PRE + 'echo "$R/$NOTES_FILE"',
     trash: PRE + 'mkdir -p "$HOME/.Trash" && mv "$R/$NOTES_FILE" "$HOME/.Trash/"',
@@ -79,7 +80,8 @@ const NS = (() => {
     finish();
     const sk = String(meta.scope || "global"), ci = sk.indexOf(":");
     return {
-      v: 1, id: meta.id || newId("n"), file: file || null, title: title || NOTE_TITLE_QUICK, created: meta.created || stampOf(),
+      // headless: the file had no workdeck header, so `created` is only a guess (the notes tab fills in the file's birth time)
+      v: 1, id: meta.id || newId("n"), file: file || null, title: title || NOTE_TITLE_QUICK, created: meta.created || stampOf(), headless: !hm || !meta.created,
       scope: sk === "global" ? { kind: "global", name: "" } : { kind: sk.slice(0, ci), id: sk.slice(ci + 1), name: meta.scopeName || "" },
       entries,
     };
@@ -115,9 +117,11 @@ const NS = (() => {
       if (!row.trim()) continue;
       const a = row.indexOf("\t"), b = row.indexOf("\t", a + 1), c = row.indexOf("\t", b + 1);
       if (c < 0) continue;
-      const head = row.slice(c + 1).replace(/\x01/g, "\n"), p = parse(head + "\n", row.slice(0, a)), mtime = Number(row.slice(a + 1, b)) * 1000;
-      // created comes from the note's header; a file without one (written by hand) counts from its last change
-      const created = /^<!-- workdeck-note .*"created"/.test(head) ? p.created : stampOf(new Date(mtime));
+      const head = row.slice(c + 1).replace(/\x01/g, "\n"), p = parse(head + "\n", row.slice(0, a));
+      const [modified, born] = row.slice(a + 1, b).split(","), mtime = Number(modified) * 1000, bornMs = Number(born) * 1000;
+      /* created comes from the note's header. A file without one was written by hand and never saved from here (a save
+       * replaces the file, so its birth time would be the last save): its birth time is when it was made. */
+      const created = /^<!-- workdeck-note .*"created"/.test(head) ? p.created : stampOf(new Date(bornMs > 0 ? bornMs : mtime));
       out.push({ file: row.slice(0, a), mtime, created, count: Number(row.slice(b + 1, c)) || 0, id: p.id, title: p.title, scope: p.scope });
     }
     return out.sort((x, y) => y.mtime - x.mtime);

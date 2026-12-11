@@ -173,6 +173,8 @@ async function openNote(file, entryId) {
   await leaveMemo();
   S.view = "note"; S.delId = null; S.panel = null; S.q = "";
   const note = H && H.note.file === file ? H.note : await NS.load(file);
+  // a note written by hand has no header yet: its first save records when the file was made, not "now"
+  if (note.headless) { const listed = S.notes.find((n) => n.file === file); if (listed && listed.created) note.created = listed.created; }
   // a conversation recorded as "live" that no helper is running belongs to a session that ended abruptly
   for (const e of note.entries) if (e.thread && e.thread.state === "live" && !(H && H.entry.id === e.id)) e.thread.state = "dead";
   S.cur = note; S.known = new Set(note.entries.map((e) => e.id));
@@ -244,8 +246,10 @@ async function leaveMemo() {
   const e = selected();
   if (e && fresh.has(e.id) && isBlank(e) && !(H && H.entry === e)) {
     fresh.delete(e.id);
+    const at = S.cur.entries.indexOf(e), note = S.cur;
     S.cur.entries = S.cur.entries.filter((x) => x !== e);
-    if (S.known.has(e.id)) S.pending = true;
+    // one that had reached the file was typed into at some point: it can be brought back for a few seconds
+    if (S.known.has(e.id)) { S.pending = true; offerUndo(note, e, at); }
     S.sel = null;
   }
   await flushSave();
@@ -267,12 +271,43 @@ async function newMemo() {
 }
 async function deleteMemo(e) {
   if (H && H.entry === e) await endHelper("done");
+  offerUndo(S.cur, e, S.cur.entries.findIndex((x) => x.id === e.id));
   S.cur.entries = S.cur.entries.filter((x) => x.id !== e.id);
   S.delId = null;
   if (S.sel === e.id) { const next = sortMemos(S.cur.entries)[0]; S.sel = next ? next.id : null; }
   clearTimeout(saveTimer); saveTimer = null; S.pending = false;
   await persist(S.cur); // e's id is still in S.known, so the merge does not bring it back from the file
   renderMemos(); renderEditor(false); renderList();
+}
+
+/* Undo for a memo that left its note: deleted from the list, or a new memo emptied and left.
+ * 변경 전 정책: 삭제한 메모와, 내용을 모두 지우고 떠난 새 메모는 바로 사라졌다(되돌릴 방법이 없었다).
+ * 변경 후 정책: 사라질 때 6초 동안 화면 아래에 "되돌리기"를 띄운다. 누르면 메모가 원래 자리로 돌아와 저장되고 편집기에서 열린다.
+ *              그사이 다른 노트로 옮겼어도 원래 노트 파일에 되살린다. 아무것도 적지 않은 새 메모를 떠날 때는 띄우지 않는다.
+ * 변경 이유: 대장님 요청 — 남은 리스크(실수로 지운 메모, 비우고 떠난 메모의 손실)를 최대한 줄이기.
+ * 영향 범위: 노트 탭의 메모 삭제와 빈 새 메모 정리. 삭제 확인(삭제할까요?)은 그대로다. */
+const UNDO_MS = 6000;
+function offerUndo(note, entry, index) {
+  const old = $("#undo");
+  if (old) old.remove();
+  const box = el("div", { class: "undo", id: "undo", role: "status" }, el("span", {}, tr("메모를 삭제했어요")),
+    el("button", { class: "btn", onclick: guard(async () => { box.remove(); await restoreMemo(note, entry, index); }) }, tr("되돌리기")));
+  document.body.append(box);
+  setTimeout(() => box.remove(), UNDO_MS);
+}
+async function restoreMemo(note, entry, index) {
+  const put = (list) => { if (!list.some((x) => x.id === entry.id)) list.splice(Math.max(0, Math.min(index, list.length)), 0, entry); };
+  if (S.cur && S.cur.file === note.file) {
+    await leaveMemo();
+    put(S.cur.entries);
+    S.sel = entry.id; S.delId = null;
+    await persist(S.cur);
+    renderMemos(); renderEditor(true);
+    return;
+  }
+  const disk = await NS.load(note.file); // the note is no longer open: the memo goes back into its file
+  put(disk.entries);
+  await persist(disk);
 }
 
 function memoItem(e) {
@@ -772,31 +807,48 @@ $("#refresh").addEventListener("click", guard(async () => {
   const note = await NS.load(S.cur.file).catch(() => null);
   if (note) adoptLoaded(note);
 }));
+/* "저장 후 이슈로 등록" from the quick-note window (storage "notes.open", at most a minute old): the memo opens and the issue
+ * form follows. The window reuses a notes tab that is already open (openNotesTab), so the hand-over is taken at start
+ * and also whenever the tab comes forward again — by a tab that lists that note, so another notes tab leaves it alone. */
+let booted = false;
+async function takeHandoff() {
+  const h = await store.get("notes.open", null);
+  if (!h || !h.file || Date.now() - (h.at || 0) >= 60000) return false;
+  if (!S.notes.some((n) => n.file === h.file)) await refreshList();
+  if (!visible().some((n) => n.file === h.file)) return false;
+  await store.set("notes.open", null);
+  await openNote(h.file, h.entryId);
+  const e = S.cur && S.cur.file === h.file ? S.cur.entries.find((x) => x.id === h.entryId) : null;
+  if (e && h.issue) await registerIssue(e);
+  return true;
+}
+document.addEventListener("visibilitychange", guard(async () => { if (booted && !document.hidden) await takeHandoff(); }));
 /* Coming back to the tab picks up memos another window (the quick-note modal) added; the open memo keeps its caret
  * unless the set of memos changed. */
 window.addEventListener("focus", guard(async () => {
   if (H || S.view === "settings") return;
+  if (booted && (await takeHandoff())) return;
   await refreshList();
   if (!S.cur || unsavedTyping()) return;
   const note = await NS.load(S.cur.file).catch(() => null);
   if (note && JSON.stringify(note.entries.map((e) => e.id)) !== JSON.stringify(S.cur.entries.map((e) => e.id))) adoptLoaded(note);
 }));
+/* Leaves this tab's id in the shared record (sidebar/shared.js), so openNotesTab finds it again even after Muxy restores it
+ * unloaded (with the manifest title only). Done only when the title names a single tab, so it is surely this one. */
+async function registerNotesTab() {
+  const mine = [];
+  for (const p of await muxy.projects.list().catch(() => [])) for (const t of await muxy.tabs.list({ project: p.id }).catch(() => [])) if (t.kind === "extensionWebView" && (t.customTitle || t.title) === myTitle) mine.push(t.id);
+  if (mine.length === 1) await rememberTabKey(notesKey(SC), mine[0]);
+}
 (async () => {
   try { await muxy.tabs.setTitle(myTitle); } catch { /* the default title stays */ }
+  registerNotesTab().catch(() => {});
   tabIcon("note.text");
   await loadChoices();
   await loadSorts();
   try { await refreshList(); } catch (e) { showErr(e); renderList(); }
-  const handoff = await store.get("notes.open", null); // "저장 후 이슈로 등록" from the quick-note modal
-  if (handoff && Date.now() - handoff.at < 60000) {
-    await store.set("notes.open", null);
-    try {
-      await openNote(handoff.file, handoff.entryId);
-      const e = S.cur.entries.find((x) => x.id === handoff.entryId);
-      if (e && handoff.issue) await registerIssue(e);
-      return;
-    } catch (err) { showErr(err); }
-  }
+  booted = true;
+  try { if (await takeHandoff()) return; } catch (err) { showErr(err); }
   const first = shownNotes()[0];
   if (first) await openNote(first.file); else renderNote();
 })();

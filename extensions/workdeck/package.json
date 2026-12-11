@@ -83,8 +83,7 @@
         "id": "open-notes",
         "title": "Workdeck: Notes",
         "action": {
-          "kind": "openTab",
-          "tabType": "notes"
+          "kind": "event"
         }
       }
     ],

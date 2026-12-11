@@ -2,7 +2,10 @@
 $("#add-folder").addEventListener("click", () => addFolder());
 $("#add-group").addEventListener("click", () => createGroup());
 $("#more").addEventListener("click", (e) => { e.stopPropagation(); moreMenu(anchor(e.currentTarget)); });
-$("#notes").addEventListener("click", () => openNotesFor(null));
+$("#notes").addEventListener("click", () => openNotesFor(null).catch(failAlert(tr("노트를 열지 못했어요"))));
+/* The palette command "Workdeck: Notes" (an event command, see package.json) opens the same reused all-notes tab.
+ * Before: it was an openTab command, which opened a new notes tab every time. */
+muxy.events.subscribe("command.open-notes", () => openNotesFor(null).catch(failAlert(tr("노트를 열지 못했어요"))));
 // the issue manager belongs to one project: the header button opens the selected project's, like its row menu does
 $("#issues").addEventListener("click", () => {
   const p = data.projects.find(isCurrent);

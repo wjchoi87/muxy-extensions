@@ -1204,8 +1204,10 @@ async function openBoard() {
  * The tab is opened where the user currently is, then moved into the project, so no project switch happens
  * before it holds a tab (switching to a project without tabs can make Muxy open an empty terminal).
  * The tab is found again through findManagerTab (sidebar/shared.js): the remembered id, the id the create modal left,
- * the tab's own title, or a single not-yet-loaded tab of that kind (notes have no fixed title, so only the ids). */
+ * the tab's own title, or a single not-yet-loaded tab of that kind. A project's notes go through openNotesTab, which
+ * finds them in any project (the quick-note window opens them too). */
 async function openManager(p, tabType, extra = {}) {
+  if (tabType === "notes") return openNotesFor(extra.scope || { kind: "proj", id: p.id, name: p.name });
   const key = `${p.id}:${tabType}`;
   const known = await findManagerTab(p, tabType, state.managerTabs[key]);
   if (known) {
@@ -1226,18 +1228,15 @@ async function openManager(p, tabType, extra = {}) {
   await rememberManagerTab(p.id, tabType, id);
 }
 
-/* Notes for a workspace: it has no project of its own, so the tab opens where the user is and is reused next time.
- * Before: only a scoped (ws/proj) notes tab could be opened from the sidebar.
- * Now: a null scope opens the all-notes tab (key notes:all), reused the same way.
- * Why: the owner asked for a header notes button that opens the all view.
- * Affects: tab opening/reuse only; scoped tabs behave exactly as before. */
+/* Notes for a scope (null: all notes), reused wherever the tab is — see openNotesTab in sidebar/shared.js.
+ * Before: the remembered tab was looked up among the current project's tabs only, so a notes tab left in another
+ *         project was not found and a second one opened.
+ * Now: every project's tabs are searched (remembered id, shared record, the tab's title); all / workspace notes come
+ *      to the project the user is in, a project's notes open in that project.
+ * Why: the owner saw notes tabs pile up when opening notes from different projects.
+ * Affects: the header notes button, the workspace and project notes menus. */
 async function openNotesFor(scope) {
-  const key = scope ? `notes:${scope.kind}:${scope.id}` : "notes:all";
-  const known = state.managerTabs[key];
-  const here = known ? await safe(() => muxy.tabs.list(), []) : [];
-  if (known && here.some((t) => t.id === known)) { await muxy.tabs.switchTo(known); return; }
-  const id = await muxy.tabs.open({ kind: "extensionWebView", extension: { id: muxy.extensionID, tabType: "notes", data: scope ? { scope } : {} } });
-  await muxy.tabs.switchTo(id);
-  state.managerTabs[key] = id;
-  await save();
+  const id = await openNotesTab(scope);
+  const key = notesKey(scope);
+  if (state.managerTabs[key] !== id) { state.managerTabs[key] = id; await save(); }
 }
